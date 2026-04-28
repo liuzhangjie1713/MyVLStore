@@ -233,6 +233,36 @@ func generateSequentialKeyValues(count int, valueSize int) []util.KeyValue {
 	return result
 }
 
+// 生成非均匀递增键值对
+func generateNonUniformKeyValues(count int, valueSize int, increment int) []util.KeyValue {
+	result := make([]util.KeyValue, count)
+
+	// 生成固定内容的值，避免随机生成的开销
+	value := make([]byte, valueSize)
+	for i := 0; i < valueSize; i++ {
+		value[i] = byte(i % 256)
+	}
+
+	// 生成非均匀递增的键
+	currentKey := util.Key(0)
+	for i := 0; i < count; i++ {
+		// 复制值以避免共享同一个底层数组
+		valueCopy := make([]byte, valueSize)
+		copy(valueCopy, value)
+
+		result[i] = util.KeyValue{
+			Key:   currentKey,
+			Value: valueCopy,
+		}
+
+		// 非均匀递增：递增幅度在1到10之间随机变化
+		increment := util.Key(1 + rand.Intn(increment))
+		currentKey += increment
+	}
+
+	return result
+}
+
 // TestVLStoreVerifyQuery tests the verified range query functionality of VLStore
 func TestVLStoreVerifyQuery(t *testing.T) {
 	// 创建临时目录用于测试
@@ -437,22 +467,22 @@ func TestVLStoreWriteQPSAndLatencyT(t *testing.T) {
 		epsilon      int
 		baseStateNum int
 	}{
-		{"大数据量", 8, 2, 86, 64000},
+		{"大数据量", 16, 2, 86, 64000},
 	}
 
 	// 固定值大小为1KB
-	valueSize := 1024 * 1
+	valueSize := 1024 
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			// 创建配置
-			repeat := 20
+			repeat := 10
 			var sumQPS float64
 			var sumAvgLatency time.Duration
 
 			M := 1000000
 
-			baseNum := M * 100
+			baseNum := 1 * M
 			statNum := 10000
 
 			configs := util.NewConfigs(tc.treeFanout, tc.fanout, tc.epsilon, testDir, tc.baseStateNum)
@@ -460,11 +490,21 @@ func TestVLStoreWriteQPSAndLatencyT(t *testing.T) {
 			store := NewVLStore(configs)
 
 			// 生成顺序键值对（包含基准写入和统计区间写入）
-			keyValues := generateSequentialKeyValues(baseNum+repeat*statNum+10, valueSize)
+			//keyValues := generateSequentialKeyValues(baseNum+repeat*statNum+10, valueSize)
+
+			//keyValues := generateNonUniformKeyValues(baseNum+repeat*statNum+10, valueSize, 10000)
 
 			// 先插入基准数据
+			value := make([]byte, valueSize)
+			for i := 0; i < valueSize; i++ {
+				value[i] = byte(i % 256)
+			}
 			for i := 0; i < baseNum; i++ {
-				store.Insert(keyValues[i].Key, keyValues[i].Value)
+				if i % M == 0 {
+					t.Logf("已插入 %d/%d M个键值对", i/M, baseNum/M)
+				}
+	
+				store.Insert(util.Key(i), value)
 			}
 
 			for run := 0; run < repeat; run++ {
@@ -478,7 +518,8 @@ func TestVLStoreWriteQPSAndLatencyT(t *testing.T) {
 
 				for i := baseNum + run*statNum; i < baseNum+(run+1)*statNum; i++ {
 					writeStart := time.Now()
-					store.Insert(keyValues[i].Key, keyValues[i].Value)
+					//store.Insert(keyValues[i].Key, keyValues[i].Value)
+					store.Insert(util.Key(i), value)
 					writeLatency := time.Since(writeStart)
 
 					totalLatency += writeLatency
@@ -512,7 +553,7 @@ func TestVLStoreWriteQPSAndLatencyT(t *testing.T) {
 // 测试VLStore的范围查询QPS
 func TestVLStoreRangeQueryQPST(t *testing.T) {
 	// 创建临时目录用于测试
-	testDir := "test_vlstore_range_qps_dir"
+	testDir := "/home/lzj/test_vlstore_range_qps_dir"
 	err := os.MkdirAll(testDir, 0755)
 	if err != nil {
 		t.Fatalf("创建测试目录失败: %v", err)
@@ -520,7 +561,7 @@ func TestVLStoreRangeQueryQPST(t *testing.T) {
 	defer os.RemoveAll(testDir)
 
 	// 创建配置
-	treeFanout := 8
+	treeFanout := 16
 	fanout := 2
 	epsilon := 86
 	baseStateNum := 64000
@@ -530,10 +571,12 @@ func TestVLStoreRangeQueryQPST(t *testing.T) {
 	store := NewVLStore(configs)
 
 	// 数据准备（顺序生成）
-	numEntries := 1000000
+	M := 1000000
+	numEntries := 1 * M
 	valueSize := 1024
 	// 生成顺序键值对
-	keyValues := generateSequentialKeyValues(numEntries, valueSize)
+	//keyValues := generateSequentialKeyValues(numEntries, valueSize)
+	keyValues := generateNonUniformKeyValues(numEntries, valueSize, 10000)
 
 	t.Logf("开始插入 %d 个键值对", numEntries)
 	//单线程顺序写入
@@ -554,10 +597,10 @@ func TestVLStoreRangeQueryQPST(t *testing.T) {
 		rangeSize  int
 		numQueries int
 	}{
-		{"1", 10000, 20},
-		//{"2", 20000, 20},
-		//{"3", 50000, 3},
-		//{"4", 100000, 3},
+		//{"1", 10000, 10},
+		//{"2", 20000, 10},
+		{"3", 50000, 10},
+		//{"4", 100000, 10},
 		// {"5", numEntries / 100, 20},
 		// {"6", numEntries / 50, 20},
 		// {"7", numEntries / 20, 20},
@@ -577,8 +620,13 @@ func TestVLStoreRangeQueryQPST(t *testing.T) {
 
 			for i := 0; i < tc.numQueries; i++ {
 				// 随机选择一个范围起点，确保不超出数据范围
-				startKey := util.Key(rand.Intn(numEntries - tc.rangeSize))
-				endKey := startKey + util.Key(tc.rangeSize-1)
+				//startKey := util.Key(rand.Intn(numEntries - tc.rangeSize))
+				//endKey := startKey + util.Key(tc.rangeSize-1)
+				startIndex := rand.Intn(numEntries - tc.rangeSize)
+				endIndex := startIndex + tc.rangeSize
+				startKey := keyValues[startIndex].Key
+				endKey := keyValues[endIndex].Key
+				println("query: ", startKey, keyValues[startIndex + 1].Key, endKey)
 
 				// 测量单次查询延迟
 				queryStart := time.Now()
@@ -590,10 +638,13 @@ func TestVLStoreRangeQueryQPST(t *testing.T) {
 				verifyLatency := time.Since(verifyStart)
 
 				t.Logf("第 %d 次查询时间: %v", i+1, queryLatency)
+
 				t.Logf("第 %d 次验证时间: %v", i+1, verifyLatency)
 
+				t.Logf("第 %d 次查询结果: %d", i+1, len(results))
+
 				// 验证查询结果
-				//println(results[0].Key, results[len(results)-1].Key)
+				println("result: ", results[0].Key, results[1].Key, results[len(results)-1].Key)
 				if !valid {
 					t.Errorf("第 %d 次查询验证失败，范围 [%d, %d]", i+1, startKey, endKey)
 				}
@@ -1170,10 +1221,10 @@ func TestVLStoreDiskUsage(t *testing.T) {
 		name       string
 		numEntries int // 数据条数
 	}{
-		{"0.1M", 100000},  // 0.1M
-		{"0.2M", 200000},   // 1M
-		{"0.5M", 500000},   // 5M
-		{"1M", 1000000}, // 10M
+		{"0.1M", 100000}, // 0.1M
+		{"0.2M", 200000}, // 1M
+		{"0.5M", 500000}, // 5M
+		{"1M", 1000000},  // 10M
 	}
 
 	// 固定值大小为1KB

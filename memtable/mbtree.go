@@ -217,8 +217,24 @@ func (t *MBTree) Insert(key util.Key, value util.Value) {
 		t.tmp = t.createTmpNode()
 	}
 
+	// 增量计算新键值对的哈希值
+	keyHash := t.hasher.HashKey(key)
+	valueHash := t.hasher.HashValue(value)
+	var kvBytes []byte
+	kvBytes = append(kvBytes, keyHash[:]...)
+	kvBytes = append(kvBytes, valueHash[:]...)
+	kvHash := t.hasher.HashBytes(kvBytes)
+
+	// 添加键值对和对应的哈希值
 	t.tmp.KeyValues = append(t.tmp.KeyValues, util.KeyValue{Key: key, Value: value})
-	t.tmp.ComputeHash(t.hasher)
+	t.tmp.Hashes = append(t.tmp.Hashes, kvHash)
+
+	// 重新计算节点哈希（现在只需要拼接已有的哈希值）
+	var b []byte
+	for _, hash := range t.tmp.Hashes {
+		b = append(b, hash[:]...)
+	}
+	t.tmp.Hash = t.hasher.HashBytes(b)
 
 	// 2. 如果tmpNode满了，执行提交操作
 	if len(t.tmp.KeyValues) == t.fanout {
@@ -235,16 +251,24 @@ func (t *MBTree) commitTmpNode() {
 	// 创建新叶子节点
 	newLeaf := t.createLeafNode()
 
-	// 复制临时节点数据
+	// 复制临时节点数据和哈希值
 	newLeaf.KeyValues = append(newLeaf.KeyValues, t.tmp.KeyValues...)
-	newLeaf.ComputeHash(t.hasher)
+	newLeaf.Hashes = append(newLeaf.Hashes, t.tmp.Hashes...)
+
+	// 重新计算节点哈希（直接拼接已有的哈希值）
+	var b []byte
+	for _, hash := range newLeaf.Hashes {
+		b = append(b, hash[:]...)
+	}
+	newLeaf.Hash = t.hasher.HashBytes(b)
 
 	// 插入到主树
 	t.insertLeafNode(newLeaf)
 
 	// 清空临时节点
 	t.tmp.KeyValues = t.tmp.KeyValues[:0]
-	t.tmp.ComputeHash(t.hasher)
+	t.tmp.Hashes = t.tmp.Hashes[:0]
+	t.tmp.Hash = t.hasher.HashBytes([]byte{})
 }
 
 func (t *MBTree) insertLeafNode(leaf *leafNode) {
@@ -381,6 +405,7 @@ func (t *MBTree) createLeafNode() *leafNode {
 	leaf := &leafNode{
 		Parent:    nil,
 		KeyValues: make([]util.KeyValue, 0),
+		Hashes:    make([]util.H256, 0),
 		Next:      nil,
 	}
 	leaf.ComputeHash(t.hasher)
@@ -402,6 +427,7 @@ func (t *MBTree) createTmpNode() *leafNode {
 	tmp := &leafNode{
 		Parent:    nil,
 		KeyValues: make([]util.KeyValue, 0),
+		Hashes:    make([]util.H256, 0),
 		Next:      nil,
 	}
 	tmp.ComputeHash(t.hasher)
@@ -541,6 +567,7 @@ func (n *internalNode) SearchProveIdxRange(startKey, endKey util.Key) (int, int)
 type leafNode struct {
 	Parent    *internalNode
 	KeyValues []util.KeyValue
+	Hashes    []util.H256
 	Next      *leafNode
 	Hash      util.H256
 }
@@ -554,12 +581,24 @@ func (n *leafNode) GetHash() util.H256 {
 }
 
 func (n *leafNode) ComputeHash(hasher util.Hasher) {
+	// 确保Hashes数组与KeyValues数组长度一致
+	if len(n.Hashes) != len(n.KeyValues) {
+		n.Hashes = make([]util.H256, len(n.KeyValues))
+		// 计算每个键值对的哈希值
+		for i, kv := range n.KeyValues {
+			keyHash := hasher.HashKey(kv.Key)
+			valueHash := hasher.HashValue(kv.Value)
+			var kvBytes []byte
+			kvBytes = append(kvBytes, keyHash[:]...)
+			kvBytes = append(kvBytes, valueHash[:]...)
+			n.Hashes[i] = hasher.HashBytes(kvBytes)
+		}
+	}
+
+	// 拼接所有键值对的哈希值后再哈希
 	var b []byte
-	for _, kv := range n.KeyValues {
-		keyHash := hasher.HashKey(kv.Key)
-		valueHash := hasher.HashValue(kv.Value)
-		b = append(b, keyHash[:]...)
-		b = append(b, valueHash[:]...)
+	for _, kvHash := range n.Hashes {
+		b = append(b, kvHash[:]...)
 	}
 	n.Hash = hasher.HashBytes(b)
 }

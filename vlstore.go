@@ -1,8 +1,8 @@
 package vlstore
 
 import (
-	"VLStore/memtable"
 	"VLStore/disktable"
+	"VLStore/memtable"
 	"VLStore/util"
 	"encoding/binary"
 	"fmt"
@@ -35,12 +35,15 @@ VLStore consists of:
 	(iii) a vector of levels that stores each level's LevelRuns
 */
 type VLStore struct {
-	configs  *util.Configs
+	configs *util.Configs
 	memTable *memtable.MBTree
+	//memTable *memtable.BaseMBTree
 	//mu                         sync.RWMutex
 	immutableMemTableVec       []*memtable.MBTree // immutable memtables, waiting to be flushed to disk
-	immutableMemTableVecLock   sync.RWMutex
+	//immutableMemTableVec     []*memtable.BaseMBTree // immutable memtables, waiting to be flushed to disk
+	immutableMemTableVecLock sync.RWMutex
 	flushImmutableMemTableChan chan *memtable.MBTree // channel to notify the flush goroutine to flush immutable memtable to disk
+	//flushImmutableMemTableChan chan *memtable.BaseMBTree // channel to notify the flush goroutine to flush immutable memtable to disk
 	diskTableVec               []*disktable.MerkleLearnedTable
 	componentIDCnt             atomic.Int64 // this helps to generate a component_id
 	componentMetaMap           map[int]*ComponentMeta
@@ -51,9 +54,11 @@ type VLStore struct {
 // create a new index with given configs
 func NewVLStore(configs *util.Configs) *VLStore {
 	vl := &VLStore{
-		configs:                    configs,
+		configs: configs,
 		immutableMemTableVec:       []*memtable.MBTree{},
+		//immutableMemTableVec: []*memtable.BaseMBTree{},
 		flushImmutableMemTableChan: make(chan *memtable.MBTree, 16),
+		//flushImmutableMemTableChan: make(chan *memtable.BaseMBTree, 16),
 		diskTableVec:               []*disktable.MerkleLearnedTable{},
 		componentIDCnt:             atomic.Int64{},
 		componentMetaMap:           make(map[int]*ComponentMeta),
@@ -61,6 +66,7 @@ func NewVLStore(configs *util.Configs) *VLStore {
 		cacheManager:               disktable.NewCacheManager(),
 	}
 	vl.memTable = memtable.NewBPlusTree(vl.newComponentID(), configs.TreeFanout)
+	//vl.memTable = memtable.NewBaseBPlusTree(vl.newComponentID(), configs.TreeFanout)
 	vl.componentMetaMapLock.Lock()
 	vl.componentMetaMap[vl.memTable.GetComponentID()] = newComponentMeta(-1, -1, util.H256{})
 	vl.componentMetaMapLock.Unlock()
@@ -76,7 +82,6 @@ func (vl *VLStore) getMeta() {
 	if err != nil {
 		panic(err)
 	}
-
 
 	// read component_id_cnt（atomic.Int64{},） from the file
 	componentIDCntBytes := make([]byte, 8)
@@ -140,6 +145,7 @@ func (vl *VLStore) Insert(key util.Key, value util.Value) {
 		vl.immutableMemTableVecLock.Unlock()
 
 		vl.memTable = memtable.NewBPlusTree(vl.newComponentID(), vl.configs.Fanout)
+		//vl.memTable = memtable.NewBaseBPlusTree(vl.newComponentID(), vl.configs.Fanout)
 		vl.componentMetaMapLock.Lock()
 		vl.componentMetaMap[vl.memTable.GetComponentID()] = newComponentMeta(-1, -1, util.H256{})
 		vl.componentMetaMapLock.Unlock()
@@ -189,15 +195,15 @@ func (vl *VLStore) Search(key util.Key) util.Value {
 	// search disk tables on the disk
 	for _, diskTable := range vl.diskTableVec {
 		diskTableID := diskTable.ComponentID
-			vl.componentMetaMapLock.RLock()
-			diskTableMeta := vl.componentMetaMap[diskTableID]
-			minK := diskTableMeta.MinKey
-			maxK := diskTableMeta.MaxKey
-			vl.componentMetaMapLock.RUnlock()
-			if key >= minK && key <= maxK {
-				keyValue := diskTable.SearchTable(key, vl.configs, vl.cacheManager)
-				if keyValue != nil {
-					return keyValue.Value
+		vl.componentMetaMapLock.RLock()
+		diskTableMeta := vl.componentMetaMap[diskTableID]
+		minK := diskTableMeta.MinKey
+		maxK := diskTableMeta.MaxKey
+		vl.componentMetaMapLock.RUnlock()
+		if key >= minK && key <= maxK {
+			keyValue := diskTable.SearchTable(key, vl.configs, vl.cacheManager)
+			if keyValue != nil {
+				return keyValue.Value
 			}
 		}
 	}
@@ -246,10 +252,9 @@ type DiskTableProofOrHash struct {
 	isHash  bool
 }
 
-
 type VLStoreProof struct {
-	memTableProofVec []*MemTableProofOrHash
-	diskTableProofVec    []*DiskTableProofOrHash
+	memTableProofVec  []*MemTableProofOrHash
+	diskTableProofVec []*DiskTableProofOrHash
 }
 
 func (vl *VLStore) SearchWithProof(startKey util.Key, endKey util.Key) *VLStoreProof {
@@ -260,13 +265,14 @@ func (vl *VLStore) SearchWithProof(startKey util.Key, endKey util.Key) *VLStoreP
 	componentIDSet := vl.SearchRangeFromComponentMeta(startKey, endKey)
 
 	vlStoreProof := &VLStoreProof{
-		memTableProofVec: []*MemTableProofOrHash{},
-		diskTableProofVec:    []*DiskTableProofOrHash{},
+		memTableProofVec:  []*MemTableProofOrHash{},
+		diskTableProofVec: []*DiskTableProofOrHash{},
 	}
 
 	// search in the memtable
 	memTableStart := time.Now()
 	memTableID := vl.memTable.GetComponentID()
+	fmt.Println("memTableID: ", memTableID)
 	var memTableResults []util.KeyValue
 	var memTableProofOrHash MemTableProofOrHash
 	if componentIDSet[memTableID] {
@@ -294,10 +300,12 @@ func (vl *VLStore) SearchWithProof(startKey util.Key, endKey util.Key) *VLStoreP
 	for _, mt := range vl.immutableMemTableVec {
 		immutableMemTableStart := time.Now()
 		immutableMemTableID := mt.GetComponentID()
+		fmt.Println("immutableMemTableID :", immutableMemTableID)
 		var immutableMemTableResults []util.KeyValue
 		var immutableMemTableProofOrHash MemTableProofOrHash
 		if componentIDSet[immutableMemTableID] {
-			immutableMemTableResults, immutableMemTableProof := mt.GenerateRangeProof(startKey, endKey)
+			var immutableMemTableProof memtable.RangeProof
+			immutableMemTableResults, immutableMemTableProof = mt.GenerateRangeProof(startKey, endKey)
 			immutableMemTableProofOrHash = MemTableProofOrHash{
 				results: immutableMemTableResults,
 				proof:   immutableMemTableProof,
@@ -319,30 +327,30 @@ func (vl *VLStore) SearchWithProof(startKey util.Key, endKey util.Key) *VLStoreP
 
 	// search in the disk tables
 	for _, diskTable := range vl.diskTableVec {
-			diskTableStart := time.Now()
-			diskTableID := diskTable.ComponentID
-			fmt.Println("diskTableID :", diskTableID)
-			var diskTableResults []util.KeyValue
-			var diskTableProofOrHash DiskTableProofOrHash
-			if componentIDSet[diskTableID] {
-				var diskTableProof *disktable.TableProof
-				diskTableResults, diskTableProof = diskTable.ProveRange(startKey, endKey, vl.configs, vl.cacheManager)
-				diskTableProofOrHash = DiskTableProofOrHash{
-					results: diskTableResults,
-					proof:   *diskTableProof,
-					hash:    util.H256{},
-					isHash:  false,
-				}
-			} else {
-				diskTableProofOrHash = DiskTableProofOrHash{
-					results: diskTableResults,
-					proof:   disktable.TableProof{},
-					hash:    diskTable.Digest,
-					isHash:  true,
-				}
+		diskTableStart := time.Now()
+		diskTableID := diskTable.ComponentID
+		fmt.Println("diskTableID :", diskTableID)
+		var diskTableResults []util.KeyValue
+		var diskTableProofOrHash DiskTableProofOrHash
+		if componentIDSet[diskTableID] {
+			var diskTableProof *disktable.TableProof
+			diskTableResults, diskTableProof = diskTable.ProveRange(startKey, endKey, vl.configs, vl.cacheManager)
+			diskTableProofOrHash = DiskTableProofOrHash{
+				results: diskTableResults,
+				proof:   *diskTableProof,
+				hash:    util.H256{},
+				isHash:  false,
 			}
-			vlStoreProof.diskTableProofVec = append(vlStoreProof.diskTableProofVec, &diskTableProofOrHash)
-			fmt.Printf("DiskTable search time: %v, found %d results\n", time.Since(diskTableStart), len(diskTableResults))
+		} else {
+			diskTableProofOrHash = DiskTableProofOrHash{
+				results: diskTableResults,
+				proof:   disktable.TableProof{},
+				hash:    diskTable.Digest,
+				isHash:  true,
+			}
+		}
+		vlStoreProof.diskTableProofVec = append(vlStoreProof.diskTableProofVec, &diskTableProofOrHash)
+		fmt.Printf("DiskTable search time: %v, found %d results\n", time.Since(diskTableStart), len(diskTableResults))
 	}
 	return vlStoreProof
 }
@@ -421,7 +429,6 @@ func (vl *VLStore) VerifyAndCollectResult(startKey util.Key, endKey util.Key, pr
 			}
 		}()
 	}
-	
 
 	wg.Wait()
 
@@ -471,6 +478,7 @@ func (vl *VLStore) VerifyAndCollectResult(startKey util.Key, endKey util.Key, pr
 // 3. Insert the run into the disk-level
 // 4. If the level reaches the capacity, merge all the runs in the level to the next level
 func (vl *VLStore) flushMemTable(table *memtable.MBTree) {
+//func (vl *VLStore) flushMemTable(table *memtable.BaseMBTree) {
 	// Load all the key-values in the memtable
 	keyValues := table.LoadAllKeyValues()
 	iter := disktable.NewInMemKeyValueIterator(keyValues)

@@ -4,6 +4,8 @@ VLStore 是一个面向论文研究的可验证日志存储原型。项目关注
 
 当前代码库不是生产级数据库，而是用于验证设计假设、复现实验结果和继续演化算法的研究系统。本文档以当前源码为准，描述已经实现的系统边界、核心模块、查询证明流程和后续开发基线。
 
+`vlstore-v2` 分支从 main 建立，新的 [Go 分页 BMB+Tree 内存组件](bmbtree/README.md)按[设计附件](docs/design/bmb-paged-attachment.md)独立实现。先运行 `go test ./bmbtree` 或 `go run ./cmd/bmbdemo -records 4096 -batch 32`。下文介绍的顶层引擎、memtable 与磁盘组件仍为 main 原型，尚未接入 v2 内存组件。论文原文为 [_VLDB_26__VLStore.pdf](_VLDB_26__VLStore.pdf)。
+
 ## 研究目标
 
 VLStore 试图回答的问题包括：

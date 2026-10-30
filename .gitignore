@@ -3,7 +3,6 @@ bin/
 *.exe
 *.out
 vendor/
-go.sum
 
 # IDE
 .idea/
@@ -31,6 +30,10 @@ build/
 
 # Python
 *.py
+__pycache__/
+
+# Generated research results
+artifacts/
 
 # Picture
 *.png

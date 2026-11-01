@@ -7,7 +7,10 @@ import (
 	"os"
 	"time"
 
-	bmb "VLStore/bmbtree"
+	"VLStore/disktable"
+	"VLStore/memtable"
+	bmb "VLStore/memtable/bmbtree"
+	"VLStore/model"
 )
 
 func main() {
@@ -21,7 +24,7 @@ func main() {
 	if *n <= 0 || *n > bmb.MaxRecords || *batch <= 0 {
 		log.Fatal("require 1 <= records <= 2^20 and a positive batch")
 	}
-	cfg := bmb.DefaultConfig()
+	cfg := memtable.DefaultConfig()
 	if *capacity == 0 {
 		cfg.MaxRecords = (uint64(*n) + 31) / 32 * 32
 	} else {
@@ -29,15 +32,15 @@ func main() {
 	}
 	switch *algorithm {
 	case "sha256":
-		cfg.Algorithm = bmb.SHA256
+		cfg.Algorithm = model.SHA256
 	case "blake3":
-		cfg.Algorithm = bmb.BLAKE3
+		cfg.Algorithm = model.BLAKE3
 	default:
 		log.Fatal("hash must be sha256 or blake3")
 	}
-	var store bmb.ValueStore
+	var store memtable.ValueStore
 	if *valuesPath != "" {
-		f, err := bmb.OpenValueFile(*valuesPath)
+		f, err := disktable.OpenValueFile(*valuesPath)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -48,11 +51,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	rows := make([]bmb.Record, *n)
+	var table memtable.MemTable = tree
+	verifier := bmb.Verifier{}
+	rows := make([]model.Record, *n)
 	for i := range rows {
-		rows[i] = bmb.Record{Key: bmb.KeyFromUint64(uint64(i)), Value: []byte(fmt.Sprintf("log-%d", i))}
+		rows[i] = model.Record{Key: model.KeyFromUint64(uint64(i)), Value: []byte(fmt.Sprintf("log-%d", i))}
 	}
-	old := tree.State()
+	old := table.Snapshot().Checkpoint()
 	captured := false
 	start := time.Now()
 	for pos := 0; pos < len(rows); {
@@ -60,17 +65,21 @@ func main() {
 		if end > len(rows) {
 			end = len(rows)
 		}
-		if err := tree.AppendBatch(rows[pos:end]); err != nil {
+		if err := table.AppendBatch(rows[pos:end]); err != nil {
 			log.Fatal(err)
 		}
 		pos = end
 		if !captured && pos >= len(rows)/2 {
-			old = tree.State()
+			old = table.Snapshot().Checkpoint()
 			captured = true
 		}
 	}
 	elapsed := time.Since(start)
-	v := tree.AcquireView()
+	v := table.Snapshot()
+	state := v.Checkpoint()
+	// This in-process demo obtains anchors from its trusted writer. A remote
+	// client must obtain these roots independently of unverified server State.
+	trustedRoot, trustedOldRoot := state.RootDigest(), old.RootDigest()
 	lo := *n - 10
 	if lo < 0 {
 		lo = 0
@@ -80,30 +89,34 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := bmb.VerifyRange(v.State(), rows[lo].Key, rows[hi].Key, result, rp); err != nil {
+	if err := verifier.VerifyRange(trustedRoot, state, rows[lo].Key, rows[hi].Key, result, rp); err != nil {
 		log.Fatal(err)
 	}
 	cp, err := v.ProveConsistency(old)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := bmb.VerifyConsistency(old, v.State(), cp); err != nil {
+	if err := verifier.VerifyConsistency(trustedOldRoot, old, trustedRoot, state, cp); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("records=%d batch=%d hash=%s frozen=%t append=%s\n", *n, *batch, *algorithm, v.Frozen(), elapsed)
-	fmt.Printf("root=%x\n", v.State().Root)
+	fmt.Printf("root=%x\n", state.RootDigest())
 	fmt.Printf("range rows=%d verified=true witness_payload=%dB\n", len(result), rp.PayloadBytes())
-	fmt.Printf("consistency %d->%d verified=true witness_payload=%dB\n", old.RecordCount, v.State().RecordCount, cp.PayloadBytes())
-	fmt.Printf("last_batch_stats=%+v\n", v.Stats())
+	fmt.Printf("consistency %d->%d verified=true proof_version=%d witness_payload=%dB\n", old.Count(), v.Count(), cp.FormatVersion(), cp.PayloadBytes())
+	fmt.Printf("last_batch_stats=%+v\n", tree.AcquireView().Stats())
 	if *indexPath != "" {
 		if !v.Frozen() {
 			log.Fatal("Index export requires records == capacity (and a multiple of 32)")
+		}
+		exporter, ok := v.(interface{ WriteIndexFile(*os.File) (int64, error) })
+		if !ok {
+			log.Fatal(memtable.ErrUnsupported)
 		}
 		f, err := os.Create(*indexPath)
 		if err != nil {
 			log.Fatal(err)
 		}
-		n, err := v.WriteIndexFile(f)
+		n, err := exporter.WriteIndexFile(f)
 		closeErr := f.Close()
 		if err != nil {
 			log.Fatal(err)

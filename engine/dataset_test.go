@@ -18,6 +18,58 @@ import (
 	"VLStore/model"
 )
 
+func TestLegacyDatasetManifest(t *testing.T) {
+	cfg := testConfig(t)
+	e, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	if _, err := e.AppendBatch(indexRows(114)); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := e.SaveDataset(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfg.Directory, datasetManifestName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "IndexKind")
+	data, err = json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &saved.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if d.State() != saved {
+		t.Fatal("legacy dataset changed checkpoint")
+	}
+	lo, hi := model.KeyFromUint64(0), model.KeyFromUint64(1000)
+	rows, proof, err := d.Snapshot().ProveRange(lo, hi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (Verifier{}).VerifyRange(saved.Root, saved, lo, hi, rows, proof); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDatasetRoundTrip(t *testing.T) {
 	cases := []struct{ k, n int }{{96, 0}, {96, 1}, {96, 31}, {96, 32}, {96, 70}, {96, 95}, {96, 96}, {96, 97}, {96, 288}, {96, 320}, {32, 1025}, {1056, 1055}, {32768, 2500}}
 	for _, a := range []model.Algorithm{model.SHA256, model.BLAKE3} {

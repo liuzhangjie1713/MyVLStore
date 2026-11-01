@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"VLStore/disktable"
+	"VLStore/internal/testutil"
 	"VLStore/memtable"
-	"VLStore/memtable/bench"
 	"VLStore/memtable/bmbtree"
 	"VLStore/model"
 )
@@ -33,7 +33,7 @@ func TestRolloverSnapshotsAndDiskPublication(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer e.Close()
-			rows := bench.OrderedRecords(320, 27)
+			rows := testutil.OrderedRecords(320, 27)
 			if n, err := e.AppendBatch(rows[:70]); err != nil || n != 70 {
 				t.Fatal(n, err)
 			}
@@ -111,7 +111,7 @@ func TestForegroundContinuesAndQueueBackpressure(t *testing.T) {
 		first.Do(func() { close(entered); <-release })
 		return realFlush(ctx, path, v, values, opts)
 	}
-	rows := bench.OrderedRecords(288, 17)
+	rows := testutil.OrderedRecords(288, 17)
 	if _, err := e.AppendBatch(rows[:96]); err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestFlushFailureRetainsMemoryAndStopsWrites(t *testing.T) {
 	e.flush = func(context.Context, string, *bmbtree.View, *disktable.ValueFile, disktable.FlushOptions) (*disktable.BMBTable, error) {
 		return nil, sentinel
 	}
-	rows := bench.OrderedRecords(97, 19)
+	rows := testutil.OrderedRecords(97, 19)
 	if n, err := e.AppendBatch(rows[:96]); n != 96 || err != nil {
 		t.Fatal(n, err)
 	}

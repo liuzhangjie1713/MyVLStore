@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"VLStore/disktable"
+	"VLStore/internal/testutil"
 	"VLStore/memtable"
 	"VLStore/model"
 )
@@ -49,7 +50,7 @@ func checkRows(t testing.TB, got, want []model.Record) {
 func TestImplementationContracts(t *testing.T) {
 	eachImplementation(t, func(t *testing.T, impl Implementation, algorithm model.Algorithm) {
 		table := mustTable(t, impl, algorithm, 128, nil)
-		rows := OrderedRecords(128, 17)
+		rows := testutil.OrderedRecords(128, 17)
 		empty := table.Snapshot()
 		if empty.Count() != 0 {
 			t.Fatal("new table not empty")
@@ -59,7 +60,7 @@ func TestImplementationContracts(t *testing.T) {
 				t.Fatal("failed batch published state")
 			}
 		}
-		if err := AppendInBatches(table, rows[:70], 7); err != nil {
+		if err := testutil.AppendInBatches(table, rows[:70], 7); err != nil {
 			t.Fatal(err)
 		}
 		old := table.Snapshot()
@@ -83,7 +84,7 @@ func TestImplementationContracts(t *testing.T) {
 		if _, err := old.Range(hi, lo); !errors.Is(err, memtable.ErrInvalidRange) {
 			t.Fatal("invalid range contract")
 		}
-		if err := AppendInBatches(table, rows[70:98], 13); err != nil {
+		if err := testutil.AppendInBatches(table, rows[70:98], 13); err != nil {
 			t.Fatal(err)
 		}
 		if old.Count() != 70 || old.Checkpoint().RootDigest() != root {
@@ -109,7 +110,7 @@ func TestImplementationContracts(t *testing.T) {
 				t.Fatal("missing point")
 			}
 		}
-		if err := AppendInBatches(table, rows[98:], 9); err != nil {
+		if err := testutil.AppendInBatches(table, rows[98:], 9); err != nil {
 			t.Fatal(err)
 		}
 		if !table.Snapshot().Frozen() {
@@ -124,8 +125,8 @@ func TestImplementationContracts(t *testing.T) {
 func TestRangeProofContracts(t *testing.T) {
 	eachImplementation(t, func(t *testing.T, impl Implementation, algorithm model.Algorithm) {
 		table := mustTable(t, impl, algorithm, 128, nil)
-		rows := OrderedRecords(98, 17)
-		if err := AppendInBatches(table, rows[:70], 7); err != nil {
+		rows := testutil.OrderedRecords(98, 17)
+		if err := testutil.AppendInBatches(table, rows[:70], 7); err != nil {
 			t.Fatal(err)
 		}
 		view := table.Snapshot()
@@ -157,7 +158,7 @@ func TestRangeProofContracts(t *testing.T) {
 		if _, _, err := view.ProveRange(hi, lo); !errors.Is(err, memtable.ErrInvalidRange) {
 			t.Fatal("invalid proof range")
 		}
-		if err := AppendInBatches(table, rows[70:], 13); err != nil {
+		if err := testutil.AppendInBatches(table, rows[70:], 13); err != nil {
 			t.Fatal(err)
 		}
 		if err := impl.Verifier.VerifyRange(root, cp, lo, hi, result, proof); err != nil {
@@ -173,7 +174,7 @@ func TestRangeProofContracts(t *testing.T) {
 func TestPointProofContracts(t *testing.T) {
 	eachImplementation(t, func(t *testing.T, impl Implementation, algorithm model.Algorithm) {
 		table := mustTable(t, impl, algorithm, 128, nil)
-		rows := OrderedRecords(70, 17)
+		rows := testutil.OrderedRecords(70, 17)
 		if err := table.AppendBatch(rows); err != nil {
 			t.Fatal(err)
 		}
@@ -203,7 +204,7 @@ func TestPointProofContracts(t *testing.T) {
 func TestConsistencyProofContracts(t *testing.T) {
 	eachImplementation(t, func(t *testing.T, impl Implementation, algorithm model.Algorithm) {
 		table := mustTable(t, impl, algorithm, 128, nil)
-		rows := OrderedRecords(98, 17)
+		rows := testutil.OrderedRecords(98, 17)
 		if err := table.AppendBatch(rows[:70]); err != nil {
 			t.Fatal(err)
 		}
@@ -240,8 +241,8 @@ func TestImplementationWithValueFile(t *testing.T) {
 			}
 			defer file.Close()
 			table := mustTable(t, impl, model.SHA256, 96, file)
-			rows := OrderedRecords(96, 23)
-			if err := AppendInBatches(table, rows, 11); err != nil {
+			rows := testutil.OrderedRecords(96, 23)
+			if err := testutil.AppendInBatches(table, rows, 11); err != nil {
 				t.Fatal(err)
 			}
 			view := table.Snapshot()

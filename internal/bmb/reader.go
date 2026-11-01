@@ -5,7 +5,7 @@ import (
 	"sort"
 	"time"
 
-	"VLStore/memtable"
+	"VLStore/component"
 	"VLStore/model"
 )
 
@@ -23,10 +23,10 @@ type Reader struct {
 	state  State
 	source PageSource
 	buffer *Page
-	values memtable.ValueReader
+	values component.ValueReader
 }
 
-func NewReader(state State, source PageSource, values memtable.ValueReader) (*Reader, error) {
+func NewReader(state State, source PageSource, values component.ValueReader) (*Reader, error) {
 	if err := checkState(state); err != nil {
 		return nil, err
 	}
@@ -35,24 +35,24 @@ func NewReader(state State, source PageSource, values memtable.ValueReader) (*Re
 	}
 	return &Reader{state: state, source: source, values: values}, nil
 }
-func (r *Reader) State() State                { return r.state }
-func (r *Reader) Frozen() bool                { return r.state.RecordCount == r.state.MaxRecords }
-func (r *Reader) Snapshot() memtable.Snapshot { return readSnapshot{r} }
+func (r *Reader) State() State                 { return r.state }
+func (r *Reader) Frozen() bool                 { return r.state.RecordCount == r.state.MaxRecords }
+func (r *Reader) Snapshot() component.Snapshot { return readSnapshot{r} }
 
 // readSnapshot adapts the same native Reader used by memory queries.
 type readSnapshot struct{ *Reader }
 
-func (s readSnapshot) Count() uint64                   { return s.state.RecordCount }
-func (s readSnapshot) Checkpoint() memtable.Checkpoint { return s.state }
-func (s readSnapshot) ProveGet(key Key) (Record, bool, memtable.Proof, error) {
+func (s readSnapshot) Count() uint64                    { return s.state.RecordCount }
+func (s readSnapshot) Checkpoint() component.Checkpoint { return s.state }
+func (s readSnapshot) ProveGet(key Key) (Record, bool, component.Proof, error) {
 	row, found, p, err := s.Reader.ProveGet(key)
 	return row, found, p, err
 }
-func (s readSnapshot) ProveRange(lo, hi Key) ([]Record, memtable.Proof, error) {
+func (s readSnapshot) ProveRange(lo, hi Key) ([]Record, component.Proof, error) {
 	rows, p, err := s.Reader.ProveRange(lo, hi)
 	return rows, p, err
 }
-func (s readSnapshot) ProveConsistency(old memtable.Checkpoint) (memtable.Proof, error) {
+func (s readSnapshot) ProveConsistency(old component.Checkpoint) (component.Proof, error) {
 	state, ok := checkpointState(old)
 	if !ok {
 		return nil, badProof("expected BMB checkpoint")
@@ -253,7 +253,7 @@ func (q *readSession) recordsMeasured(a, b uint64, stats *QueryStats) ([]Record,
 		started = time.Now()
 	}
 	out := make([]Record, len(entries))
-	if batch, ok := q.r.values.(memtable.BatchValueReader); ok {
+	if batch, ok := q.r.values.(component.BatchValueReader); ok {
 		refs := make([]model.RecordRef, len(entries))
 		for i, e := range entries {
 			refs[i] = e.Ref
@@ -308,7 +308,7 @@ func (v *View) ProveConsistency(old State) (ConsistencyProof, error) {
 	return v.reader().ProveConsistency(old)
 }
 
-var _ memtable.Snapshot = readSnapshot{}
+var _ component.Snapshot = readSnapshot{}
 
 // ProveRangeWithStats instruments phase wall times for diagnostic experiments.
 // Normal queries do not read a clock. Counts of physical I/O require OS tools.

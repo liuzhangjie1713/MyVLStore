@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"VLStore/component"
 	"VLStore/memtable"
 	"VLStore/model"
 )
@@ -68,12 +69,12 @@ type State struct {
 }
 
 var (
-	ErrFrozen       = memtable.ErrFrozen
-	ErrCapacity     = memtable.ErrCapacity
-	ErrOrder        = memtable.ErrOrder
-	ErrNotFull      = memtable.ErrNotFull
-	ErrProof        = memtable.ErrProof
-	ErrInvalidRange = memtable.ErrInvalidRange
+	ErrFrozen       = component.ErrFrozen
+	ErrCapacity     = component.ErrCapacity
+	ErrOrder        = component.ErrOrder
+	ErrNotFull      = component.ErrNotFull
+	ErrProof        = component.ErrProof
+	ErrInvalidRange = component.ErrInvalidRange
 )
 
 // Stats counts index-maintenance work for one published batch. Values and

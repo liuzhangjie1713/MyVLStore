@@ -1,6 +1,9 @@
 package bmb
 
-import "VLStore/memtable"
+import (
+	"VLStore/component"
+	"VLStore/memtable"
+)
 
 const Kind = "bmbtree"
 
@@ -14,21 +17,21 @@ func (p RangeProof) FormatVersion() uint8       { return p.Version }
 func (p ConsistencyProof) FormatVersion() uint8 { return p.Version }
 
 // Snapshot adapts the immutable native View to the engine-wide contract.
-func (t *Tree) Snapshot() memtable.Snapshot { return snapshot{t.AcquireView()} }
+func (t *Tree) Snapshot() component.Snapshot { return snapshot{t.AcquireView()} }
 
 type snapshot struct{ *View }
 
-func (s snapshot) Count() uint64                   { return s.state.RecordCount }
-func (s snapshot) Checkpoint() memtable.Checkpoint { return s.state }
-func (s snapshot) ProveGet(key Key) (Record, bool, memtable.Proof, error) {
+func (s snapshot) Count() uint64                    { return s.state.RecordCount }
+func (s snapshot) Checkpoint() component.Checkpoint { return s.state }
+func (s snapshot) ProveGet(key Key) (Record, bool, component.Proof, error) {
 	row, found, p, err := s.View.ProveGet(key)
 	return row, found, p, err
 }
-func (s snapshot) ProveRange(lo, hi Key) ([]Record, memtable.Proof, error) {
+func (s snapshot) ProveRange(lo, hi Key) ([]Record, component.Proof, error) {
 	rows, p, err := s.View.ProveRange(lo, hi)
 	return rows, p, err
 }
-func (s snapshot) ProveConsistency(old memtable.Checkpoint) (memtable.Proof, error) {
+func (s snapshot) ProveConsistency(old component.Checkpoint) (component.Proof, error) {
 	state, ok := checkpointState(old)
 	if !ok {
 		return nil, badProof("expected BMB checkpoint")
@@ -40,7 +43,7 @@ func (s snapshot) ProveConsistency(old memtable.Checkpoint) (memtable.Proof, err
 // type-checked before delegating to the native independently anchored verifier.
 type Verifier struct{}
 
-func (Verifier) VerifyGet(root Digest, cp memtable.Checkpoint, key Key, row Record, found bool, proof memtable.Proof) error {
+func (Verifier) VerifyGet(root Digest, cp component.Checkpoint, key Key, row Record, found bool, proof component.Proof) error {
 	state, ok := checkpointState(cp)
 	p, proofOK := rangeProof(proof)
 	if !ok || !proofOK {
@@ -48,7 +51,7 @@ func (Verifier) VerifyGet(root Digest, cp memtable.Checkpoint, key Key, row Reco
 	}
 	return VerifyGet(root, state, key, row, found, p)
 }
-func (Verifier) VerifyRange(root Digest, cp memtable.Checkpoint, lo, hi Key, rows []Record, proof memtable.Proof) error {
+func (Verifier) VerifyRange(root Digest, cp component.Checkpoint, lo, hi Key, rows []Record, proof component.Proof) error {
 	state, ok := checkpointState(cp)
 	p, proofOK := rangeProof(proof)
 	if !ok || !proofOK {
@@ -56,7 +59,7 @@ func (Verifier) VerifyRange(root Digest, cp memtable.Checkpoint, lo, hi Key, row
 	}
 	return VerifyRange(root, state, lo, hi, rows, p)
 }
-func (Verifier) VerifyConsistency(oldRoot Digest, oldCP memtable.Checkpoint, nextRoot Digest, nextCP memtable.Checkpoint, proof memtable.Proof) error {
+func (Verifier) VerifyConsistency(oldRoot Digest, oldCP component.Checkpoint, nextRoot Digest, nextCP component.Checkpoint, proof component.Proof) error {
 	old, oldOK := checkpointState(oldCP)
 	next, nextOK := checkpointState(nextCP)
 	p, proofOK := consistencyProof(proof)
@@ -66,7 +69,7 @@ func (Verifier) VerifyConsistency(oldRoot Digest, oldCP memtable.Checkpoint, nex
 	return VerifyConsistency(oldRoot, old, nextRoot, next, p)
 }
 
-func checkpointState(cp memtable.Checkpoint) (State, bool) {
+func checkpointState(cp component.Checkpoint) (State, bool) {
 	switch s := cp.(type) {
 	case State:
 		return s, true
@@ -77,7 +80,7 @@ func checkpointState(cp memtable.Checkpoint) (State, bool) {
 	}
 	return State{}, false
 }
-func rangeProof(proof memtable.Proof) (RangeProof, bool) {
+func rangeProof(proof component.Proof) (RangeProof, bool) {
 	switch p := proof.(type) {
 	case RangeProof:
 		return p, true
@@ -88,7 +91,7 @@ func rangeProof(proof memtable.Proof) (RangeProof, bool) {
 	}
 	return RangeProof{}, false
 }
-func consistencyProof(proof memtable.Proof) (ConsistencyProof, bool) {
+func consistencyProof(proof component.Proof) (ConsistencyProof, bool) {
 	switch p := proof.(type) {
 	case ConsistencyProof:
 		return p, true
@@ -101,11 +104,11 @@ func consistencyProof(proof memtable.Proof) (ConsistencyProof, bool) {
 }
 
 var (
-	_ memtable.MemTable      = (*Tree)(nil)
-	_ memtable.Snapshot      = snapshot{}
-	_ memtable.Checkpoint    = State{}
-	_ memtable.Proof         = RangeProof{}
-	_ memtable.Proof         = ConsistencyProof{}
-	_ memtable.Verifier      = Verifier{}
-	_ memtable.IndexExporter = snapshot{}
+	_ memtable.MemTable       = (*Tree)(nil)
+	_ component.Snapshot      = snapshot{}
+	_ component.Checkpoint    = State{}
+	_ component.Proof         = RangeProof{}
+	_ component.Proof         = ConsistencyProof{}
+	_ component.Verifier      = Verifier{}
+	_ component.IndexExporter = snapshot{}
 )

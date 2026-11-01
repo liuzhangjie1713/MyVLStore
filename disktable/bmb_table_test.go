@@ -12,8 +12,8 @@ import (
 	"testing"
 
 	"VLStore/disktable"
+	"VLStore/internal/testutil"
 	"VLStore/memtable"
-	"VLStore/memtable/bench"
 	bmb "VLStore/memtable/bmbtree"
 	"VLStore/model"
 )
@@ -32,7 +32,7 @@ func diskFixture(t testing.TB, n, valueBytes int, algorithm model.Algorithm) (*b
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := bench.OrderedRecords(n, valueBytes)
+	rows := testutil.OrderedRecords(n, valueBytes)
 	oldN := 70
 	if oldN >= n {
 		oldN = n - 1

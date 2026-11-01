@@ -11,7 +11,7 @@ import (
 	"sync"
 
 	"VLStore/disktable"
-	"VLStore/internal/mmr"
+	"VLStore/index"
 	"VLStore/memtable"
 	"VLStore/memtable/bmbtree"
 	"VLStore/model"
@@ -26,12 +26,14 @@ type datasetManifest struct {
 	Version      uint32
 	State        State
 	ActiveLogEnd uint64
+	IndexKind    string `json:",omitempty"`
 }
 
 // DatasetOptions controls reads separately from how the dataset was built.
 // ExpectedRoot, when supplied, must come from an independently accepted writer
 // checkpoint. ReadOptions.ExpectedRoot is a component option and must be nil.
 type DatasetOptions struct {
+	Index        index.Factory // trusted implementation; nil selects MMR
 	ReadOptions  disktable.BMBOptions
 	ExpectedRoot *model.Digest
 }
@@ -90,7 +92,7 @@ func (e *Engine) SaveDataset(ctx context.Context) (State, error) {
 		}
 	}
 	state := e.State()
-	manifest := datasetManifest{Version: datasetVersion, State: state, ActiveLogEnd: e.activeValues.Size()}
+	manifest := datasetManifest{Version: datasetVersion, State: state, ActiveLogEnd: e.activeValues.Size(), IndexKind: indexFactory(e.cfg.Index).Kind()}
 	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return State{}, err
@@ -172,7 +174,20 @@ func OpenDataset(directory string, opts DatasetOptions) (*Dataset, error) {
 	if opts.ExpectedRoot != nil {
 		root = *opts.ExpectedRoot
 	}
-	if err := state.validate(root); err != nil {
+	factory := indexFactory(opts.Index)
+	kind := manifest.IndexKind
+	// Legacy manifests used MMR implicitly. The manifest never selects code.
+	if kind == "" {
+		kind = "mmr"
+	}
+	if kind != factory.Kind() {
+		return nil, errors.New("dataset index implementation mismatch")
+	}
+	directoryIndex, verifier, err := newIndex(factory, state.Algorithm)
+	if err != nil {
+		return nil, err
+	}
+	if err := state.validateWith(root, verifier); err != nil {
 		return nil, err
 	}
 	if manifest.ActiveLogEnd < disktable.ValueFileHeaderBytes || state.ActiveState.RecordCount == 0 && manifest.ActiveLogEnd != disktable.ValueFileHeaderBytes {
@@ -186,8 +201,7 @@ func OpenDataset(directory string, opts DatasetOptions) (*Dataset, error) {
 			d.Close()
 		}
 	}()
-	mountains, _ := mmr.New(state.Algorithm)
-	var frozen []frozenSlot
+	var frozen []*componentHandle
 	var lastKey model.Key
 	for i := uint64(0); i < state.FrozenCount(); i++ {
 		base := filepath.Join(directory, fmt.Sprintf("%06d", i+1))
@@ -210,15 +224,15 @@ func OpenDataset(directory string, opts DatasetOptions) (*Dataset, error) {
 			return nil, badProof("unordered saved components")
 		}
 		lastKey = desc.MaxKey
-		c := &component{id: desc.ComponentID, start: desc.StartSeq}
+		c := &componentHandle{id: desc.ComponentID, start: desc.StartSeq}
 		c.current.Store(&published{view: table.Snapshot(), disk: true})
-		frozen = append(frozen, frozenSlot{desc, c})
-		if err := mountains.Append(desc.hash(state.Algorithm)); err != nil {
+		frozen = append(frozen, c)
+		if err := directoryIndex.Append(desc); err != nil {
 			return nil, err
 		}
 	}
-	if mountains.View().Root() != state.FrozenRoot {
-		return nil, badProof("saved MMR root mismatch")
+	if directoryIndex.Snapshot().State().Root != state.FrozenRoot {
+		return nil, badProof("saved component index root mismatch")
 	}
 	cfg := memtable.DefaultConfig()
 	cfg.Algorithm, cfg.MaxRecords = state.Algorithm, state.MaxCompRecords
@@ -241,11 +255,11 @@ func OpenDataset(directory string, opts DatasetOptions) (*Dataset, error) {
 			return nil, err
 		}
 	}
-	rebuilt := checkpointState(active.State(), frozen, mountains.View())
+	rebuilt := checkpointState(active.State(), directoryIndex.Snapshot())
 	if rebuilt != state {
 		return nil, badProof("replayed dataset checkpoint mismatch")
 	}
-	d.snapshot = &Snapshot{state: rebuilt, frozen: frozen, active: active.Snapshot(), mmr: mountains.View()}
+	d.snapshot = &Snapshot{state: rebuilt, frozen: frozen, active: active.Snapshot(), index: directoryIndex.Snapshot(), verifier: verifier}
 	ok = true
 	return d, nil
 }

@@ -1,7 +1,9 @@
 package bmb
 
-import "VLStore/memtable"
+import (
+	"VLStore/component"
+	"VLStore/memtable"
+)
 
-// Shared value storage contracts; file storage lives in disktable.
-type ValueStore = memtable.ValueStore
+type ValueStore = component.ValueStore
 type MemoryValues = memtable.MemoryValues

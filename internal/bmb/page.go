@@ -1,10 +1,9 @@
 package bmb
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 
-	"github.com/zeebo/blake3"
+	"VLStore/internal/digest"
 )
 
 // Page is the shared big-endian, pointer-free 4096-byte format.
@@ -12,12 +11,7 @@ import (
 type Page [PageBytes]byte
 type hashing struct{ algorithm Algorithm }
 
-func (h hashing) sum(b []byte) Digest {
-	if h.algorithm == BLAKE3 {
-		return Digest(blake3.Sum256(b))
-	}
-	return Digest(sha256.Sum256(b))
-}
+func (h hashing) sum(b []byte) Digest { return digest.Sum(h.algorithm, b) }
 func (h hashing) slot(k Key, d Digest) Digest {
 	var b [48]byte
 	copy(b[:16], k[:])

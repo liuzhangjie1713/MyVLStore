@@ -4,14 +4,15 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"VLStore/internal/mmr"
-	"VLStore/memtable"
+	"VLStore/component"
+	"VLStore/index"
+	"VLStore/internal/digest"
 	"VLStore/memtable/bmbtree"
 	"VLStore/model"
 )
 
-var ErrProof = memtable.ErrProof
-var ErrInvalidRange = memtable.ErrInvalidRange
+var ErrProof = component.ErrProof
+var ErrInvalidRange = component.ErrInvalidRange
 
 func badProof(message string) error { return fmt.Errorf("%w: %s", ErrProof, message) }
 
@@ -47,11 +48,15 @@ func (s State) hash() model.Digest {
 	}
 	off += copy(data[off:], s.FrozenRoot[:])
 	copy(data[off:], s.ActiveState.Root[:])
-	return mmr.Hash(s.Algorithm, data[:])
+	return digest.Sum(s.Algorithm, data[:])
 }
-func (s State) validate(root model.Digest) error {
+func (s State) validate(root model.Digest) error { return s.validateWith(root, defaultIndexVerifier()) }
+func (s State) indexState() index.State {
+	return index.State{Algorithm: s.Algorithm, Count: s.FrozenCount(), Root: s.FrozenRoot}
+}
+func (s State) validateWith(root model.Digest, verifier index.Verifier) error {
 	k := s.MaxCompRecords
-	if !mmr.ValidAlgorithm(s.Algorithm) || k == 0 || k > bmbtree.MaxRecords || k%bmbtree.Capacity != 0 {
+	if !digest.Valid(s.Algorithm) || k == 0 || k > bmbtree.MaxRecords || k%bmbtree.Capacity != 0 {
 		return badProof("invalid global configuration")
 	}
 	if s.Root != root || s.hash() != root {
@@ -69,7 +74,10 @@ func (s State) validate(root model.Digest) error {
 		return badProof("noncanonical empty bounds")
 	}
 	if c == 0 {
-		empty, _ := mmr.Root(s.Algorithm, 0, nil)
+		empty, err := verifier.EmptyRoot(s.Algorithm)
+		if err != nil {
+			return err
+		}
 		if s.FrozenRoot != empty || s.FrozenMaxKey != (model.Key{}) || s.MinKey != a.MinKey || s.MaxKey != a.MaxKey {
 			return badProof("invalid unfrozen bounds")
 		}
@@ -88,30 +96,14 @@ func (s State) validate(root model.Digest) error {
 	return nil
 }
 
-// Descriptor's fixed 96B encoding is the authenticated MMR leaf payload.
-type Descriptor struct {
-	Index, ComponentID, StartSeq, RecordCount uint64
-	MinKey, MaxKey                            model.Key
-	Root                                      model.Digest
-}
+// Descriptor is the shared component-index payload.
+type Descriptor = index.Descriptor
 
-func (d Descriptor) hash(a model.Algorithm) model.Digest {
-	var data [96]byte
-	off := 0
-	for _, n := range []uint64{d.Index, d.ComponentID, d.StartSeq, d.RecordCount} {
-		binary.BigEndian.PutUint64(data[off:off+8], n)
-		off += 8
-	}
-	off += copy(data[off:], d.MinKey[:])
-	off += copy(data[off:], d.MaxKey[:])
-	copy(data[off:], d.Root[:])
-	return mmr.Leaf(a, data[:])
-}
-func (d Descriptor) validate(index uint64, s State) error {
-	if index >= s.FrozenCount() || d.Index != index || d.ComponentID != index+1 || d.StartSeq != index*s.MaxCompRecords || d.RecordCount != s.MaxCompRecords || d.MinKey.Compare(d.MaxKey) >= 0 {
+func validateDescriptor(d Descriptor, position uint64, s State) error {
+	if position >= s.FrozenCount() || d.Index != position || d.ComponentID != position+1 || d.StartSeq != position*s.MaxCompRecords || d.RecordCount != s.MaxCompRecords || d.MinKey.Compare(d.MaxKey) >= 0 {
 		return badProof("invalid frozen descriptor")
 	}
-	if index == 0 && d.MinKey != s.MinKey || index+1 == s.FrozenCount() && d.MaxKey != s.FrozenMaxKey {
+	if position == 0 && d.MinKey != s.MinKey || position+1 == s.FrozenCount() && d.MaxKey != s.FrozenMaxKey {
 		return badProof("global/frozen boundary mismatch")
 	}
 	return nil
@@ -124,7 +116,7 @@ func frozenDescriptor(index uint64, cp bmbtree.State, s State) (Descriptor, erro
 		return Descriptor{}, err
 	}
 	d := descriptor(index, cp)
-	if err := d.validate(index, s); err != nil {
+	if err := validateDescriptor(d, index, s); err != nil {
 		return Descriptor{}, err
 	}
 	if cp.MaxRecords != s.MaxCompRecords || cp.Algorithm != s.Algorithm {

@@ -8,8 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"VLStore/component"
 	"VLStore/internal/bmb"
-	"VLStore/memtable"
 	"VLStore/model"
 )
 
@@ -47,7 +47,7 @@ func (t *BMBTable) IOStats() IndexIOStats {
 	return IndexIOStats{t.source.readCalls.Load(), t.source.readBytes.Load(), t.source.hits.Load(), t.source.pinnedBytes}
 }
 
-type singleValues struct{ memtable.ValueReader }
+type singleValues struct{ component.ValueReader }
 
 var sourceID atomic.Uint64
 
@@ -64,7 +64,7 @@ type diskPages struct {
 
 // OpenBMB opens a frozen index. The supplied ValueReader remains caller-owned.
 // Close must run after all table queries/snapshots have finished.
-func OpenBMB(path string, values memtable.ValueReader, opts BMBOptions) (*BMBTable, error) {
+func OpenBMB(path string, values component.ValueReader, opts BMBOptions) (*BMBTable, error) {
 	if values == nil || opts.InternalCache > CacheNone {
 		return nil, errors.New("invalid disk table options")
 	}

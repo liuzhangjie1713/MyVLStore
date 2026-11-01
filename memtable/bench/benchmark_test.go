@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"VLStore/internal/testutil"
 	"VLStore/memtable"
 	"VLStore/model"
 )
@@ -13,7 +14,7 @@ import (
 // publication and index maintenance. It is not an index-only write benchmark.
 func BenchmarkAppend(b *testing.B) {
 	const n = 32768
-	rows := OrderedRecords(n, 128)
+	rows := testutil.OrderedRecords(n, 128)
 	for _, impl := range Implementations() {
 		for _, algorithm := range []model.Algorithm{model.SHA256, model.BLAKE3} {
 			for _, batch := range []int{1, 8, 32, 64, 256, 1024} {
@@ -22,7 +23,7 @@ func BenchmarkAppend(b *testing.B) {
 					b.SetBytes(n * 128)
 					for i := 0; i < b.N; i++ {
 						table := mustTable(b, impl, algorithm, n, nil)
-						if err := AppendInBatches(table, rows, batch); err != nil {
+						if err := testutil.AppendInBatches(table, rows, batch); err != nil {
 							b.Fatal(err)
 						}
 					}
@@ -36,12 +37,12 @@ func BenchmarkAppend(b *testing.B) {
 
 func BenchmarkVerifiedQuery(b *testing.B) {
 	const n = 32768 + 13
-	rows := OrderedRecords(n, 128)
+	rows := testutil.OrderedRecords(n, 128)
 	for _, impl := range Implementations() {
 		for _, algorithm := range []model.Algorithm{model.SHA256, model.BLAKE3} {
 			b.Run(fmt.Sprintf("%s/hash%d", impl.Name, algorithm), func(b *testing.B) {
 				table := mustTable(b, impl, algorithm, 32800, nil)
-				if err := AppendInBatches(table, rows, 256); err != nil {
+				if err := testutil.AppendInBatches(table, rows, 256); err != nil {
 					b.Fatal(err)
 				}
 				view := table.Snapshot()
@@ -130,7 +131,7 @@ func benchmarkPointQuery(b *testing.B, verifier memtable.Verifier, view memtable
 }
 
 func BenchmarkConsistency(b *testing.B) {
-	rows := OrderedRecords(32800, 128)
+	rows := testutil.OrderedRecords(32800, 128)
 	for _, impl := range Implementations() {
 		for _, algorithm := range []model.Algorithm{model.SHA256, model.BLAKE3} {
 			b.Run(fmt.Sprintf("%s/hash%d", impl.Name, algorithm), func(b *testing.B) {

@@ -29,10 +29,13 @@ build/
 *.log
 
 # Python
-*.py
 __pycache__/
+.venv/
+*.pyc
 
-# Generated research results
+# Generated research inputs and results
+data/*
+!data/README.md
 artifacts/
 
 # Picture

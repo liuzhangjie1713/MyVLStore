@@ -1,8 +1,8 @@
 package engine
 
 import (
-	"VLStore/internal/mmr"
-	"VLStore/memtable"
+	"VLStore/component"
+	"VLStore/index"
 	"VLStore/memtable/bmbtree"
 	"VLStore/model"
 )
@@ -12,14 +12,13 @@ type BridgeWitness struct {
 	Proof bmbtree.ConsistencyProof
 }
 type ConsistencyProof struct {
-	Version  uint8
-	Active   *bmbtree.ConsistencyProof
-	OldPeaks []model.Digest
-	Bridge   *BridgeWitness
-	Suffix   []model.Digest
+	Version uint8
+	Active  *bmbtree.ConsistencyProof
+	Index   *index.Proof
+	Bridge  *BridgeWitness
 }
 
-func consistencyPart(view memtable.Snapshot, old bmbtree.State) (bmbtree.ConsistencyProof, error) {
+func consistencyPart(view component.Snapshot, old bmbtree.State) (bmbtree.ConsistencyProof, error) {
 	proof, err := view.ProveConsistency(old)
 	if err != nil {
 		return bmbtree.ConsistencyProof{}, err
@@ -48,13 +47,13 @@ func checkTransition(old, next State) error {
 	return nil
 }
 func (s *Snapshot) ProveConsistency(old State) (ConsistencyProof, error) {
-	if err := old.validate(old.Root); err != nil {
+	if err := old.validateWith(old.Root, s.verifier); err != nil {
 		return ConsistencyProof{}, err
 	}
 	if err := checkTransition(old, s.state); err != nil {
 		return ConsistencyProof{}, err
 	}
-	p := ConsistencyProof{Version: 1}
+	p := ConsistencyProof{Version: globalProofVersion}
 	if old.TotalRecords == 0 || old.TotalRecords == s.state.TotalRecords {
 		return p, nil
 	}
@@ -70,15 +69,6 @@ func (s *Snapshot) ProveConsistency(old State) (ConsistencyProof, error) {
 		p.Active = &local
 		return p, nil
 	}
-	var err error
-	p.OldPeaks, err = s.mmr.BlockHashes(0, c1)
-	if err != nil {
-		return ConsistencyProof{}, err
-	}
-	oldRoot, err := mmr.Root(s.state.Algorithm, c1, p.OldPeaks)
-	if err != nil || oldRoot != old.FrozenRoot {
-		return ConsistencyProof{}, badProof("unrelated frozen prefix")
-	}
 	view, cp, err := s.frozenView(c1)
 	if err != nil {
 		return ConsistencyProof{}, err
@@ -88,39 +78,41 @@ func (s *Snapshot) ProveConsistency(old State) (ConsistencyProof, error) {
 		return ConsistencyProof{}, err
 	}
 	p.Bridge = &BridgeWitness{State: cp, Proof: local}
-	p.Suffix, err = s.mmr.BlockHashes(c1+1, c2)
+	proof, err := s.index.ProveExtension(old.indexState(), descriptor(c1, cp))
 	if err != nil {
 		return ConsistencyProof{}, err
 	}
+	p.Index = &proof
+
 	return p, nil
 }
-func (Verifier) VerifyConsistency(oldRoot model.Digest, old State, nextRoot model.Digest, next State, p ConsistencyProof) error {
-	if err := old.validate(oldRoot); err != nil {
+func (v Verifier) VerifyConsistency(oldRoot model.Digest, old State, nextRoot model.Digest, next State, p ConsistencyProof) error {
+	if err := old.validateWith(oldRoot, v.indexVerifier()); err != nil {
 		return err
 	}
-	if err := next.validate(nextRoot); err != nil {
+	if err := next.validateWith(nextRoot, v.indexVerifier()); err != nil {
 		return err
 	}
 	if err := checkTransition(old, next); err != nil {
 		return err
 	}
-	if p.Version != 1 {
+	if p.Version != globalProofVersion {
 		return badProof("unsupported consistency version")
 	}
 	if old.TotalRecords == 0 || old.TotalRecords == next.TotalRecords {
-		if p.Active != nil || p.Bridge != nil || len(p.OldPeaks)+len(p.Suffix) != 0 {
+		if p.Active != nil || p.Bridge != nil || p.Index != nil {
 			return badProof("extraneous empty/same consistency material")
 		}
 		return nil
 	}
 	c1, c2 := old.FrozenCount(), next.FrozenCount()
 	if c1 == c2 {
-		if old.FrozenRoot != next.FrozenRoot || old.FrozenMaxKey != next.FrozenMaxKey || p.Active == nil || p.Bridge != nil || len(p.OldPeaks)+len(p.Suffix) != 0 {
+		if old.FrozenRoot != next.FrozenRoot || old.FrozenMaxKey != next.FrozenMaxKey || p.Active == nil || p.Bridge != nil || p.Index != nil {
 			return badProof("invalid active transition")
 		}
 		return bmbtree.VerifyConsistency(old.ActiveState.Root, old.ActiveState, next.ActiveState.Root, next.ActiveState, *p.Active)
 	}
-	if p.Active != nil || p.Bridge == nil {
+	if p.Active != nil || p.Bridge == nil || p.Index == nil {
 		return badProof("missing or extraneous bridge")
 	}
 	d, err := frozenDescriptor(c1, p.Bridge.State, next)
@@ -130,13 +122,16 @@ func (Verifier) VerifyConsistency(oldRoot model.Digest, old State, nextRoot mode
 	if err := bmbtree.VerifyConsistency(old.ActiveState.Root, old.ActiveState, d.Root, p.Bridge.State, p.Bridge.Proof); err != nil {
 		return err
 	}
-	if err := mmr.Extend(old.Algorithm, c1, c2, p.OldPeaks, old.FrozenRoot, d.hash(old.Algorithm), p.Suffix, next.FrozenRoot); err != nil {
-		return badProof("MMR extension authentication failed")
+	if err := v.indexVerifier().VerifyExtension(old.indexState(), next.indexState(), d, *p.Index); err != nil {
+		return badProof("component index extension authentication failed")
 	}
 	return nil
 }
 func (p ConsistencyProof) PayloadBytes() int {
-	n := 3 + 32*(len(p.OldPeaks)+len(p.Suffix))
+	n := 3
+	if p.Index != nil {
+		n += p.Index.PayloadBytes()
+	}
 	if p.Active != nil {
 		n += p.Active.PayloadBytes()
 	}

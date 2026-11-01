@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"VLStore/memtable/bench"
+	"VLStore/internal/testutil"
 	"VLStore/model"
 )
 
@@ -15,7 +15,7 @@ func BenchmarkGlobalIndex(b *testing.B) {
 	for _, a := range []model.Algorithm{model.SHA256, model.BLAKE3} {
 		b.Run(fmt.Sprintf("hash%d", a), func(b *testing.B) {
 			e := indexEngine(b, a)
-			rows := bench.OrderedRecords(96*64+18, 128)
+			rows := testutil.OrderedRecords(96*64+18, 128)
 			e.AppendBatch(rows[:70])
 			old := e.State()
 			if _, err := e.AppendBatch(rows[70:]); err != nil {

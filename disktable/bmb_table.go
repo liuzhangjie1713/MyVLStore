@@ -25,7 +25,7 @@ const (
 
 type BMBOptions struct {
 	InternalCache   InternalCache
-	Cache           *PageCache    // optional bounded shared cache for remaining internal pages
+	Cache           *PageCache    // optional shared budget for pinned and LRU internal pages
 	PerRecordValues bool          // experiment control: hide the batch-read capability
 	ExpectedRoot    *model.Digest // optional independently accepted root
 }
@@ -106,8 +106,12 @@ func OpenBMB(path string, values component.ValueReader, opts BMBOptions) (*BMBTa
 	source.readCalls.Store(1)
 	source.readBytes.Store(bmb.PageBytes)
 	top := len(levels) - 1
-	for l := 1; l <= top; l++ {
+	// Prioritize roots when a shared budget cannot pin every requested level.
+	for l := top; l >= 1; l-- {
 		if opts.InternalCache == CacheNone || opts.InternalCache == CacheTop && l < top-1 {
+			continue
+		}
+		if !source.cache.reservePinned(source.id, int(levels[l].Pages)) {
 			continue
 		}
 		pages := make([]bmb.Page, int(levels[l].Pages))

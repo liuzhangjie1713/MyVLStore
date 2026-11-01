@@ -22,6 +22,7 @@ type RecordRef = bmb.RecordRef
 type Entry = bmb.Entry
 type RecordHeader = bmb.RecordHeader
 type Config = bmb.Config
+type MemoryLayout = bmb.MemoryLayout
 type ValueStore = bmb.ValueStore
 type MemoryValues = bmb.MemoryValues
 
@@ -42,6 +43,12 @@ func New(componentID, startSeq uint64, cfg Config, values ValueStore) (*Tree, er
 func NewKey(timestamp, seq uint64) Key { return bmb.NewKey(timestamp, seq) }
 func KeyFromUint64(value uint64) Key   { return bmb.KeyFromUint64(value) }
 func DefaultConfig() Config            { return bmb.DefaultConfig() }
+func MemoryLayoutForSize(size uint64) (MemoryLayout, error) {
+	return bmb.MemoryLayoutForSize(size)
+}
+func MemoryLayoutForRecords(records uint64) (MemoryLayout, error) {
+	return bmb.MemoryLayoutForRecords(records)
+}
 func VerifyGet(root Digest, state State, key Key, row Record, found bool, p RangeProof) error {
 	return bmb.VerifyGet(root, state, key, row, found, p)
 }

@@ -20,7 +20,7 @@ import (
 func indexEngine(t testing.TB, a model.Algorithm) *Engine {
 	t.Helper()
 	cfg := testConfig(t)
-	cfg.Memory.Algorithm = a
+	cfg.Algorithm = a
 	cfg.Flush.NoSync = true
 	e, err := Open(cfg)
 	if err != nil {

@@ -331,3 +331,41 @@ func TestSharedInternalCacheBudgetAndClose(t *testing.T) {
 		t.Fatal("closed source retained in cache")
 	}
 }
+
+func TestSharedPinnedAndLRUBudget(t *testing.T) {
+	memory, _, values, path, rows := diskFixture(t, 1056, 17, model.SHA256)
+	flushed, err := disktable.FlushBMB(context.Background(), path, memory, values, disktable.FlushOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flushed.Close()
+	cache := disktable.NewPageCache(2)
+	opts := disktable.BMBOptions{InternalCache: disktable.CacheAll, Cache: cache}
+	first, err := disktable.OpenBMB(path, values, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := disktable.OpenBMB(path, values, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if first.IOStats().PinnedBytes != bmb.PageBytes || second.IOStats().PinnedBytes != bmb.PageBytes || cache.Bytes() != 2*bmb.PageBytes {
+		t.Fatal("pinned pages bypassed the shared budget", first.IOStats(), second.IOStats(), cache.Bytes())
+	}
+	first.Close()
+	if cache.Bytes() != bmb.PageBytes {
+		t.Fatal("closing did not release the pinned reservation", cache.Bytes())
+	}
+	if _, ok, err := second.Get(rows[1024].Key); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if cache.Bytes() != 2*bmb.PageBytes {
+		t.Fatal("released pinned space was not reusable by LRU", cache.Bytes())
+	}
+	second.Close()
+	if cache.Bytes() != 0 {
+		t.Fatal("closed tables retained cache space")
+	}
+}

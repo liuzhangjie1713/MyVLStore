@@ -8,10 +8,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync"
+	"strconv"
+	"strings"
 
 	"VLStore/disktable"
-	"VLStore/index"
 	"VLStore/memtable"
 	"VLStore/memtable/bmbtree"
 	"VLStore/model"
@@ -23,52 +23,16 @@ const datasetVersion = 1
 // The full frozen directory is implied by State and numbered file names.
 // Only the active log needs an explicit end to exclude later unsaved appends.
 type datasetManifest struct {
-	Version      uint32
-	State        State
-	ActiveLogEnd uint64
-	IndexKind    string `json:",omitempty"`
+	Version         uint32
+	State           State
+	ActiveLogEnd    uint64
+	IndexKind       string `json:",omitempty"`
+	WriteBufferSize uint64 `json:",omitempty"` // build configuration; State already commits to the effective K
 }
 
-// DatasetOptions controls reads separately from how the dataset was built.
-// ExpectedRoot, when supplied, must come from an independently accepted writer
-// checkpoint. ReadOptions.ExpectedRoot is a component option and must be nil.
-type DatasetOptions struct {
-	Index        index.Factory // trusted implementation; nil selects MMR
-	ReadOptions  disktable.BMBOptions
-	ExpectedRoot *model.Digest
-}
-
-// Dataset owns read-only files and one reconstructed active memory index.
-// Finish using its snapshots before Close. It has no append or Flush worker.
-type Dataset struct {
-	snapshot  *Snapshot
-	values    []*disktable.ValueFile
-	tables    []*disktable.BMBTable
-	closeOnce sync.Once
-	closeErr  error
-}
-
-func (d *Dataset) State() State        { return d.snapshot.State() }
-func (d *Dataset) Snapshot() *Snapshot { return d.snapshot }
-func (d *Dataset) Close() error {
-	d.closeOnce.Do(func() {
-		for _, table := range d.tables {
-			d.closeErr = errors.Join(d.closeErr, table.Close())
-		}
-		for _, values := range d.values {
-			d.closeErr = errors.Join(d.closeErr, values.Close())
-		}
-		d.tables, d.values = nil, nil
-		d.snapshot = nil
-	})
-	return d.closeErr
-}
-
-// SaveDataset publishes a fixed experiment input, including a partial active
-// component. It pauses writes, drains submitted Flushes, syncs the active log
-// and atomically replaces dataset.json. NoSync retains its explicit experimental
-// meaning. Later writes are excluded until another successful SaveDataset.
-func (e *Engine) SaveDataset(ctx context.Context) (State, error) {
+// Checkpoint pauses writes, drains Flushes and publishes the current durable
+// boundary. Close also checkpoints automatically. NoSync remains experimental.
+func (e *Engine) Checkpoint(ctx context.Context) (State, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -86,13 +50,21 @@ func (e *Engine) SaveDataset(ctx context.Context) (State, error) {
 	case <-ctx.Done():
 		return State{}, ctx.Err()
 	}
+	return e.saveCheckpointLocked(ctx)
+}
+
+// The caller owns the writer and has already drained any background Flushes.
+func (e *Engine) saveCheckpointLocked(ctx context.Context) (State, error) {
+	if err := ctx.Err(); err != nil {
+		return State{}, err
+	}
 	if !e.cfg.Flush.NoSync {
 		if err := e.activeValues.Sync(); err != nil {
 			return State{}, err
 		}
 	}
 	state := e.State()
-	manifest := datasetManifest{Version: datasetVersion, State: state, ActiveLogEnd: e.activeValues.Size(), IndexKind: indexFactory(e.cfg.Index).Kind()}
+	manifest := datasetManifest{Version: datasetVersion, State: state, ActiveLogEnd: e.activeValues.Size(), IndexKind: indexFactory(e.cfg.Index).Kind(), WriteBufferSize: e.cfg.WriteBufferSize}
 	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return State{}, err
@@ -130,27 +102,22 @@ func (e *Engine) SaveDataset(ctx context.Context) (State, error) {
 			return State{}, err
 		}
 	}
+	e.savedRoot = state.Root
 	return state, nil
 }
 
-// OpenDataset opens a saved checkpoint, not the newest files in the directory.
-// Frozen indexes are reused; only the active log prefix is replayed. A saved
-// root and every reconstructed State field must match before publication.
-func OpenDataset(directory string, opts DatasetOptions) (*Dataset, error) {
-	if opts.ReadOptions.ExpectedRoot != nil || opts.ReadOptions.InternalCache > disktable.CacheNone {
-		return nil, errors.New("invalid dataset read options")
-	}
+func readManifest(directory string) (datasetManifest, error) {
 	f, err := os.Open(filepath.Join(directory, datasetManifestName))
 	if err != nil {
-		return nil, err
+		return datasetManifest{}, err
 	}
 	info, err := f.Stat()
 	if err != nil || info.Size() > 64<<10 {
 		f.Close()
 		if err != nil {
-			return nil, err
+			return datasetManifest{}, err
 		}
-		return nil, errors.New("dataset metadata too large")
+		return datasetManifest{}, errors.New("dataset metadata too large")
 	}
 	var manifest datasetManifest
 	decoder := json.NewDecoder(io.LimitReader(f, 64<<10))
@@ -164,104 +131,143 @@ func OpenDataset(directory string, opts DatasetOptions) (*Dataset, error) {
 	}
 	f.Close()
 	if err != nil {
-		return nil, err
+		return datasetManifest{}, err
 	}
+	return manifest, nil
+}
+
+// restore reconstructs the saved state. Writable reopen accepts only the exact
+// saved boundary; read-only opens can inspect that prefix while a writer grows it.
+func (e *Engine) restore(manifest datasetManifest) error {
 	state := manifest.State
 	if manifest.Version != datasetVersion {
-		return nil, errors.New("unsupported dataset version")
+		return errors.New("unsupported dataset version")
 	}
+	if e.cfg.Algorithm != 0 && e.cfg.Algorithm != state.Algorithm {
+		return errors.New("hash algorithm does not match the saved database")
+	}
+	e.cfg.Algorithm = state.Algorithm
+	layout, err := bmbtree.MemoryLayoutForRecords(state.MaxCompRecords)
+	if err != nil {
+		return err
+	}
+	if layout.Size() > e.cfg.WriteBufferSize {
+		return errors.New("write buffer size is smaller than the saved component layout")
+	}
+	e.layout = layout
 	root := state.Root
-	if opts.ExpectedRoot != nil {
-		root = *opts.ExpectedRoot
+	if e.cfg.ExpectedRoot != nil {
+		root = *e.cfg.ExpectedRoot
 	}
-	factory := indexFactory(opts.Index)
+	factory := indexFactory(e.cfg.Index)
 	kind := manifest.IndexKind
-	// Legacy manifests used MMR implicitly. The manifest never selects code.
 	if kind == "" {
-		kind = "mmr"
+		kind = "mmr" // legacy checkpoints never select implementation code
 	}
 	if kind != factory.Kind() {
-		return nil, errors.New("dataset index implementation mismatch")
+		return errors.New("database index implementation mismatch")
 	}
-	directoryIndex, verifier, err := newIndex(factory, state.Algorithm)
+	e.index, e.verifier, err = newIndex(factory, state.Algorithm)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := state.validateWith(root, verifier); err != nil {
-		return nil, err
+	if err := state.validateWith(root, e.verifier); err != nil {
+		return err
 	}
 	if manifest.ActiveLogEnd < disktable.ValueFileHeaderBytes || state.ActiveState.RecordCount == 0 && manifest.ActiveLogEnd != disktable.ValueFileHeaderBytes {
-		return nil, model.ErrRecord
+		return model.ErrRecord
 	}
-
-	d := &Dataset{}
-	ok := false
-	defer func() {
-		if !ok {
-			d.Close()
+	if !e.cfg.ReadOnly {
+		if err := checkComponentFiles(e.cfg.Directory, state.ActiveState.ComponentID, true); err != nil {
+			return err
 		}
-	}()
-	var frozen []*componentHandle
+	}
 	var lastKey model.Key
 	for i := uint64(0); i < state.FrozenCount(); i++ {
-		base := filepath.Join(directory, fmt.Sprintf("%06d", i+1))
+		base := filepath.Join(e.cfg.Directory, fmt.Sprintf("%06d", i+1))
 		values, err := disktable.OpenReadOnlyValueFile(base + ".vlog")
 		if err != nil {
-			return nil, err
+			return err
 		}
-		d.values = append(d.values, values)
-		table, err := disktable.OpenBMB(base+".idx", values, opts.ReadOptions)
+		e.files = append(e.files, values)
+		table, err := disktable.OpenBMB(base+".idx", values, e.cfg.Flush.ReadOptions)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		d.tables = append(d.tables, table)
-		cp := table.State()
-		desc, err := frozenDescriptor(i, cp, state)
+		e.disks = append(e.disks, table)
+		desc, err := frozenDescriptor(i, table.State(), state)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if i > 0 && lastKey.Compare(desc.MinKey) >= 0 {
-			return nil, badProof("unordered saved components")
+			return badProof("unordered saved components")
 		}
 		lastKey = desc.MaxKey
 		c := &componentHandle{id: desc.ComponentID, start: desc.StartSeq}
 		c.current.Store(&published{view: table.Snapshot(), disk: true})
-		frozen = append(frozen, c)
-		if err := directoryIndex.Append(desc); err != nil {
-			return nil, err
+		e.frozen = append(e.frozen, c)
+		if err := e.index.Append(desc); err != nil {
+			return err
 		}
 	}
-	if directoryIndex.Snapshot().State().Root != state.FrozenRoot {
-		return nil, badProof("saved component index root mismatch")
+	if e.index.Snapshot().State().Root != state.FrozenRoot {
+		return badProof("saved component index root mismatch")
 	}
-	cfg := memtable.DefaultConfig()
-	cfg.Algorithm, cfg.MaxRecords = state.Algorithm, state.MaxCompRecords
-	var store memtable.ValueStore
-	var values *disktable.ValueFile
-	if state.ActiveState.RecordCount > 0 {
-		values, err = disktable.OpenReadOnlyValueFile(filepath.Join(directory, fmt.Sprintf("%06d.vlog", state.ActiveState.ComponentID)))
-		if err != nil {
-			return nil, err
-		}
-		d.values = append(d.values, values)
-		store = values
+	openValues := disktable.OpenReadOnlyValueFile
+	if !e.cfg.ReadOnly {
+		openValues = disktable.OpenExistingValueFile
 	}
-	active, err := bmbtree.New(state.ActiveState.ComponentID, state.ActiveState.StartSeq, cfg, store)
+	values, err := openValues(filepath.Join(e.cfg.Directory, fmt.Sprintf("%06d.vlog", state.ActiveState.ComponentID)))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if values != nil {
-		if err := restoreActive(active, values, manifest.ActiveLogEnd, state.ActiveState.RecordCount); err != nil {
-			return nil, err
+	e.files = append(e.files, values)
+	if !e.cfg.ReadOnly && values.Size() != manifest.ActiveLogEnd {
+		return ErrUncommitted
+	}
+	memory := memtable.Config{Algorithm: state.Algorithm, MaxRecords: state.MaxCompRecords, ValueHashWorkers: e.cfg.ValueHashWorkers}
+	e.active, err = bmbtree.New(state.ActiveState.ComponentID, state.ActiveState.StartSeq, memory, values)
+	if err != nil {
+		return err
+	}
+	if err := restoreActive(e.active, values, manifest.ActiveLogEnd, state.ActiveState.RecordCount); err != nil {
+		return err
+	}
+	if checkpointState(e.active.State(), e.index.Snapshot()) != state {
+		return badProof("replayed database checkpoint mismatch")
+	}
+	e.activeValues = values
+	e.activeComponent = &componentHandle{id: state.ActiveState.ComponentID, start: state.ActiveState.StartSeq}
+	e.activeComponent.current.Store(&published{view: e.active.Snapshot()})
+	e.lastKey, e.haveKey = state.MaxKey, state.TotalRecords > 0
+	e.savedRoot = state.Root
+	e.publish()
+	return nil
+}
+
+// The prototype detects unfinished writes instead of deleting or adopting them.
+func checkComponentFiles(directory string, activeID uint64, existing bool) error {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, datasetManifestName+".tmp-") {
+			return fmt.Errorf("%w: %s", ErrUncommitted, name)
+		}
+		if !strings.HasSuffix(name, ".vlog") && !strings.Contains(name, ".idx") {
+			continue
+		}
+		ext := filepath.Ext(name)
+		id, parseErr := strconv.ParseUint(strings.TrimSuffix(name, ext), 10, 64)
+		allowed := existing && parseErr == nil && id > 0 && name == fmt.Sprintf("%06d%s", id, ext)
+		allowed = allowed && (ext == ".vlog" && id <= activeID || ext == ".idx" && id < activeID)
+		if !allowed {
+			return fmt.Errorf("%w: %s", ErrUncommitted, name)
 		}
 	}
-	rebuilt := checkpointState(active.State(), directoryIndex.Snapshot())
-	if rebuilt != state {
-		return nil, badProof("replayed dataset checkpoint mismatch")
-	}
-	d.snapshot = &Snapshot{state: rebuilt, frozen: frozen, active: active.Snapshot(), index: directoryIndex.Snapshot(), verifier: verifier}
-	ok = true
-	return d, nil
+	return nil
 }
 
 func restoreActive(tree *bmbtree.Tree, values *disktable.ValueFile, end, count uint64) error {

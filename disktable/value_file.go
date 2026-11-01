@@ -76,6 +76,12 @@ func OpenValueFile(path string) (*ValueFile, error) {
 func OpenReadOnlyValueFile(path string) (*ValueFile, error) {
 	return openValueFile(path, os.O_RDONLY, false)
 }
+
+// OpenExistingValueFile opens an existing log for appends without creating a
+// missing file. The engine must validate its end against the saved checkpoint.
+func OpenExistingValueFile(path string) (*ValueFile, error) {
+	return openValueFile(path, os.O_RDWR, false)
+}
 func CreateValueFile(path string) (*ValueFile, error) {
 	return openValueFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, true)
 }

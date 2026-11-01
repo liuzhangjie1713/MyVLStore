@@ -15,10 +15,10 @@ VLStore 是面向严格有序可信日志的 Go 存储引擎研究原型，主�
 | 内存与磁盘复用页面和承诺 | Flush 能否保持根与证明，同时省去索引重建 |
 
 当前支持有序追加、不可变快照、普通及可信点查/范围查询、前缀一致性证明、
-自动切换组件、后台 Flush，以及保存数据集后在新进程只读重开。
+自动切换组件、后台 Flush，以及正常关闭后在新进程重开、继续追加或只读查询。
 生产存储组件为 BMB+Tree，默认组件索引为普通 MMR。
 
-当前不提供随机更新、删除、独立 WAL、崩溃自动恢复、重开后续写、逐批耐久确认、
+当前不提供随机更新、删除、独立 WAL、崩溃自动恢复、逐批耐久确认、
 跨客户端分叉检测、mmap 或显式内存池。完整性能结论需要独立实验。
 
 ## 2. 模块和依赖
@@ -43,6 +43,36 @@ MMR 的默认选择集中在 engine/index.go，操作流程只使用 index 接�
 
 当前引擎的局部状态及证明组合仍使用 BMB 强类型；其他存储算法需要匹配的内存、
 磁盘与局部验证适配。组件索引已支持通过工厂独立替换，不要求改变存储组件。
+
+### 2.1 引擎资源配置
+
+| 参数 | 默认值 | 统计范围 |
+|---|---|---|
+| `WriteBufferSize` | 64MiB | 单个内存组件的 Arena、发布预留和组件元数据 |
+| `FlushQueueDepth` | 2 | 等待后台 Flush 的任务数，不含正在执行的一个任务 |
+| `ReadCacheSize` | 64MiB | 全引擎共享的固定内部页与 LRU 页数据；0 关闭缓存 |
+
+大小均以字节配置。`engine.DefaultConfig` 提供默认值；算法与正文哈希线程分别由
+`Config.Algorithm` 和 `Config.ValueHashWorkers` 设置。单组件测试和微基准仍可在
+低层 `memtable.Config` 指定 MaxRecords，引擎入口由预算推导 K。
+
+`bmbtree.MemoryLayoutForSize` 根据实际页布局选择能容纳的最大合法 K：
+`ArenaSize(K) + ReserveSize(K) <= WriteBufferSize`，K 是 32 的倍数且不超过格式上限 2^20。
+H 为容量对应的页层数，预留为 `2*H*4096 + sizeof(Tree) + 2*sizeof(View)`，
+覆盖发布前后两份 View 的 Buffer、私有右脊柱和组件对象；不使用任意比例预留。
+小于最小组件预算时返回错误；超过格式上限时通过有效 K 与实际布局报告未使用预算。
+
+该预算不包含批次工作区、正文暂存、长期持有的历史快照、Go 分配器取整和运行时开销。
+队列中的组件、正在 Flush 的组件与下一组件预分配各自占用内存，因此 64MiB 不是总写缓冲或 RSS 上限。
+`Engine.Stats` 报告三个资源参数、`ComponentMemory` 布局与 `ReadCacheUsed`；演示启动时打印配置和有效 K。
+
+创建和重开均使用 `engine.Open(cfg)`，配置通过 `engine.DefaultConfig(directory)` 初始化。
+`CreateIfMissing`、`ErrorIfExists` 默认 false；首次创建设置前者，需要独占新建时同时设置后者。
+`ReadOnly` 默认 false，设为 true 时读取已保存检查点，不启动 Flush worker，也不允许追加或发布检查点。
+`ExpectedRoot` 可指定独立保留的可信根；算法默认 SHA256，显式设置 0 时接受已有库的算法，新库选择 SHA256。
+已有库保持保存的 K；新写缓冲预算必须容纳该布局，显式哈希算法及索引实现必须匹配。
+读缓存和队列等运行时资源可在重开时调整；缓存占用统一由 `Engine.Stats().ReadCacheUsed` 获取。
+引擎自行建立共享缓存，不接受通过低层 ReadOptions.Cache 注入另一份缓存。
 
 ## 3. 公共数据与接口
 
@@ -190,11 +220,15 @@ index.Proof 保存 Kind、Version、Data，可直接 JSON 往返。
 
 ```go
 cfg := engine.DefaultConfig(directory)
+cfg.CreateIfMissing = true
 cfg.Index = mmr.Factory{} // 省略时同样默认 MMR
 store, err := engine.Open(cfg)
 // 客户端从可信写者取得根，独立设置匹配实现：
 verifier := engine.Verifier{Index: cfg.Index.Verifier()}
-opts := engine.DatasetOptions{Index: cfg.Index, ExpectedRoot: &trustedRoot}
+readerConfig := cfg
+readerConfig.CreateIfMissing, readerConfig.ReadOnly = false, true
+readerConfig.ExpectedRoot = &trustedRoot
+reader, err := engine.Open(readerConfig)
 ```
 
 默认 engine.Verifier{} 使用 MMR。新增实现放在 index/<name>，通过配置注入，
@@ -253,7 +287,7 @@ State 当前不包含 Scheme，受信客户端必须固定匹配工厂与验证�
 Flush 成功仅替换相同描述符的物理读取入口，不改变根、逻辑版本及证明语义。
 失败保留内存读取入口、记录错误并限制写入。
 WaitFlush 等待已提交的满组件，Close 排空后台任务并关闭资源；
-读者须先结束，部分尾组件不导出冻结索引，Close 不自动保存数据集。
+读者须先结束，部分尾组件不导出冻结索引；正常 Close 自动保存检查点，尾部索引在重开时重放恢复。
 
 ## 7. 跨组件查询与证明
 
@@ -318,7 +352,11 @@ return (bmbtree.Verifier{}).VerifyRange(trustedRoot, view.Checkpoint(), lo, hi, 
 - `CacheAll`：固定全部内部页；同一组件为 1057 页、约 4.13MiB。
 - `CacheNone`：不固定内部页，作为对照。
 
-可传入共同的 `NewPageCache(pages)`，在多个组件间对剩余内部页使用同一页数预算的 LRU。叶页扫描不占用它。固定页预算与 LRU 预算分别计算；关闭表会清除该来源的缓存项。缓存不提供额外信任，也不影响证明格式。
+可传入共同的 `NewPageCache(pages)`，让多个组件的固定内部页与 LRU 共用一个页数预算。
+优先为根保留固定页；预算不足以固定整层时，回退到按需读取和剩余 LRU，不额外分配固定缓存。
+`PageCache.Bytes()` 合计固定与 LRU 页数据；关闭表会释放该来源的固定额度及缓存项。
+引擎按 `ReadCacheSize/4096` 向下取整建立共享缓存。缓存元数据、查询临时页、叶页扫描及 OS 页缓存单独统计。
+低层未传共享缓存时仍按指定 InternalCache 策略固定页面。缓存不提供额外信任，也不影响证明格式。
 
 ### 8.4 发布流程
 
@@ -335,23 +373,29 @@ return (bmbtree.Verifier{}).VerifyRange(trustedRoot, view.Checkpoint(), lo, hi, 
 
 `ValueFile.AppendBatch` 按最多 1MiB 缓冲拼接顺序写入，只在整批成功后发布文件结束位置。失败时截断回批次前偏移；截断失败则拒绝后续追加。`Scan(ctx,end,callback)` 用有界缓冲解析指定前缀，返回完整记录及原始 RecordRef，不追加任何字节。日志自身不承诺崩溃下批次原子恢复。
 
-`engine.SaveDataset` 保存已同步的日志边界；`OpenDataset` 重放未满组件并核对 Root，冻结组件仍直接打开索引。NoSync 在保存时同样跳过同步，仅供实验。恢复读取使用独立的顺序扫描，不计入热查询 IOStats。
+`Engine.Checkpoint` 保存已同步的日志边界；`Open` 重放未满组件并核对 Root，冻结组件仍直接打开索引。NoSync 在保存时同样跳过同步，仅供实验。恢复读取使用独立的顺序扫描，不计入热查询 IOStats。
 
-## 9. 保存数据集与只读重开
+## 9. 检查点与统一打开
 
-SaveDataset 持有写锁、排空已有 Flush，同步活跃日志，再发布 dataset.json。
-元数据版本为 1，保存完整 State、ActiveLogEnd 与可选 IndexKind。
+Checkpoint 持有写锁、排空已有 Flush，同步活跃日志，再发布 dataset.json。
+元数据版本为 1，保存完整 State、ActiveLogEnd、可选 IndexKind 与构建时的 WriteBufferSize。
+预算是实验配置记录，经过承诺的有效 K 已包含在 State.MaxCompRecords 中；重开直接使用保存的 K，不按新预算重新推导。
 发布使用临时文件、Sync、Rename、目录 Sync；NoSync 遵循同一实验策略。
 改名后的目录同步失败可能已留下完整新元数据，调用方仍收到错误。
 
-OpenDataset 使用调用方指定的工厂，元数据 Kind 只做匹配检查；
+Open 使用调用方指定的工厂，元数据 Kind 只做匹配检查；
 缺少 IndexKind 的旧清单按原 MMR 处理。
 冻结组件直接打开 Footer 并重建索引；未满组件只重放已保存日志前缀，
 调用 RestoreBatch 重建 Main/Buffer，不重复追加正文。
 最终完整 State 必须等于保存状态。N 不必是 K 的整数倍。
-之后未再次保存的追加不进入旧数据集，即使当时的尾组件后来已 Flush。
+ReadOnly 打开只读取最后一次保存的前缀，允许已有写者在该前缀之后继续追加。
+可写打开对照检查点核对组件文件及活跃日志末尾；额外组件、索引临时文件和未保存日志尾部返回 ErrUncommitted，保留文件供检查。
+原型只支持完整检查点后的可写重开，不扫描并自动接纳异常退出留下的数据，也不自动截断或删除它们。
 
-Dataset 只提供 State、Snapshot、Close，不启动后台写任务。
+首次创建即保存空库检查点。可写实例在 Linux 上持有 LOCK 文件的独占 flock，关闭或进程退出时释放；同目录只允许一个写者。
+恢复时打开历史组件、重放活跃树，恢复 lastKey、组件编号、全局序号及后台 Flush worker。
+正常 Close 停止追加、排空 Flush，并保存尚未发布的新状态；只读 Close 只释放资源。
+Checkpoint 已成功且无后续写入时，Close 不重复发布相同检查点。所有查询和快照应在 Close 前结束使用。
 打开不逐条认证历史冻结正文，正文仍在查询验证时由已有根认证。
 省略 ExpectedRoot 只检查本地自洽，独立认证需调用方保留可信根。
 
@@ -363,7 +407,7 @@ Dataset 只提供 State、Snapshot、Close，不启动后台写任务。
 | 默认 MMR 叶/父/峰编码及 Engine/v1 根 | 不变 |
 | VLSVLG01、BMBPG003 页面和 Footer | 不变 |
 | 全局查询/一致性证明外层 | 升为 v2，使用通用 index.Proof，旧 v1 外层需重新生成 |
-| dataset.json v1 | 增加可选 IndexKind，新程序可读旧清单；旧严格解码程序不保证读取新清单 |
+| dataset.json v1 | 保存可选 IndexKind 和 WriteBufferSize，新程序可读旧清单；旧严格解码程序不保证读取新清单 |
 
 原附件三元组根已被元数据承诺替代，纯正文日志与 BMBPG002 需要重建。
 历史文档保留来源与版本，不覆盖当前规范。默认 MMR 的整理前数据集应可直接重开。
@@ -378,8 +422,8 @@ make check
 make bench-smoke
 
 go run ./cmd/bmbdemo -records 1024 -batch 17 -hash blake3
-go run ./cmd/flushdemo -records 320 -capacity 96 -batch 70 -hash sha256
-go run ./cmd/datasetdemo -mode build -dir /tmp/vlstore-dataset -records 320 -capacity 96
+go run ./cmd/flushdemo -records 320 -write-buffer-size 32768 -batch 70 -hash sha256
+go run ./cmd/datasetdemo -mode build -dir /tmp/vlstore-dataset -records 320 -write-buffer-size 32768
 go run ./cmd/datasetdemo -mode read -dir /tmp/vlstore-dataset -lo 120 -hi 620
 # 独立认证时，在 read 传入 -root <可信写者保留的64位十六进制根>
 
@@ -408,9 +452,9 @@ Arena 预留、缓存字节与进程总内存分开统计；单次 smoke 不作�
 ## 12. 扩展方式
 
 新增组件索引实现 Factory、Index、Snapshot、Verifier，通过共同契约测试后注入 Config.Index；
-客户端和 OpenDataset 显式匹配配置。默认仅提供生产 MMR 实现。
+客户端和 Open 显式匹配配置。默认仅提供生产 MMR 实现。
 新增内存算法实现 memtable.MemTable 及 component 读取/验证契约，
 在 memtable/bench.Implementations 注册相同工作负载；磁盘匹配其检查点、证明和导出格式。
 引擎接入非 BMB 存储时再提取成对适配器，避免提前引入通用协议注册系统。
 
-区间增强 MMR、独立 WAL、崩溃恢复、续写、删除和内存回收策略按后续研究目标另行设计。
+区间增强 MMR、独立 WAL、崩溃恢复、删除和内存回收策略按后续研究目标另行设计。

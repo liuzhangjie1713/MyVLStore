@@ -28,7 +28,7 @@ func TestLegacyDatasetManifest(t *testing.T) {
 	if _, err := e.AppendBatch(indexRows(114)); err != nil {
 		t.Fatal(err)
 	}
-	saved, err := e.SaveDataset(context.Background())
+	saved, err := e.Checkpoint(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +45,7 @@ func TestLegacyDatasetManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(fields, "IndexKind")
+	delete(fields, "WriteBufferSize")
 	data, err = json.Marshal(fields)
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +53,7 @@ func TestLegacyDatasetManifest(t *testing.T) {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &saved.Root})
+	d, err := Open(readOnlyConfig(cfg, &saved.Root))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +77,7 @@ func TestDatasetRoundTrip(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(fmt.Sprintf("hash%d/k%d/n%d", a, tc.k, tc.n), func(t *testing.T) {
 				cfg := testConfig(t)
-				cfg.Memory.Algorithm, cfg.Memory.MaxRecords = a, uint64(tc.k)
+				cfg.Algorithm, cfg.WriteBufferSize = a, testBufferSize(t, uint64(tc.k))
 				cfg.Flush.NoSync = true
 				e, err := Open(cfg)
 				if err != nil {
@@ -114,7 +115,7 @@ func TestDatasetRoundTrip(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				saved, err := e.SaveDataset(context.Background())
+				saved, err := e.Checkpoint(context.Background())
 				if err != nil || saved != before.State() {
 					t.Fatal("save changed state", err)
 				}
@@ -131,7 +132,7 @@ func TestDatasetRoundTrip(t *testing.T) {
 						t.Fatal("partial component was exported", err)
 					}
 				}
-				d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &saved.Root, ReadOptions: disktable.BMBOptions{InternalCache: disktable.CacheNone}})
+				d, err := Open(readOnlyConfig(cfg, &saved.Root))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -196,17 +197,14 @@ func TestDatasetExcludesUnsavedGrowth(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			saved, err := e.SaveDataset(context.Background())
+			saved, err := e.Checkpoint(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err := e.AppendBatch(rows[n:]); err != nil {
 				t.Fatal(err)
 			}
-			if err := e.Close(); err != nil {
-				t.Fatal(err)
-			}
-			d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &saved.Root})
+			d, err := Open(readOnlyConfig(cfg, &saved.Root))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -232,20 +230,20 @@ func TestDatasetSaveReplacementAndFailures(t *testing.T) {
 	defer e.Close()
 	rows := indexRows(114)
 	e.AppendBatch(rows[:70])
-	first, err := e.SaveDataset(context.Background())
+	first, err := e.Checkpoint(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := e.SaveDataset(ctx); !errors.Is(err, context.Canceled) {
+	if _, err := e.Checkpoint(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	manifestPath := filepath.Join(cfg.Directory, datasetManifestName)
 	if _, err := e.AppendBatch(rows[70:71]); err != nil {
 		t.Fatal(err)
 	}
-	second, err := e.SaveDataset(context.Background())
+	second, err := e.Checkpoint(context.Background())
 	if err != nil || second.TotalRecords != 71 || second.Root == first.Root {
 		t.Fatal("save replacement", err)
 	}
@@ -257,7 +255,7 @@ func TestDatasetSaveReplacementAndFailures(t *testing.T) {
 	if _, err := e.AppendBatch(rows[71:]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.SaveDataset(context.Background()); !errors.Is(err, sentinel) {
+	if _, err := e.Checkpoint(context.Background()); !errors.Is(err, sentinel) {
 		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(manifestPath)
@@ -267,7 +265,7 @@ func TestDatasetSaveReplacementAndFailures(t *testing.T) {
 	if !errors.Is(e.Close(), sentinel) {
 		t.Fatal("lost Flush error")
 	}
-	d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &second.Root})
+	d, err := Open(readOnlyConfig(cfg, &second.Root))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +273,7 @@ func TestDatasetSaveReplacementAndFailures(t *testing.T) {
 	if d.State() != second {
 		t.Fatal("prior saved checkpoint lost")
 	}
-	if _, err := e.SaveDataset(context.Background()); !errors.Is(err, ErrClosed) {
+	if _, err := e.Checkpoint(context.Background()); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
 
@@ -290,7 +288,7 @@ func TestDatasetCorruption(t *testing.T) {
 	}
 	rows := indexRows(114)
 	e.AppendBatch(rows)
-	saved, err := e.SaveDataset(context.Background())
+	saved, err := e.Checkpoint(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +310,7 @@ func TestDatasetCorruption(t *testing.T) {
 			data, _ := json.Marshal(bad)
 			os.WriteFile(manifestPath, data, 0600)
 			defer os.WriteFile(manifestPath, original, 0600)
-			if d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &saved.Root}); err == nil {
+			if d, err := Open(readOnlyConfig(cfg, &saved.Root)); err == nil {
 				d.Close()
 				t.Fatal("accepted corrupt manifest")
 			}
@@ -320,7 +318,7 @@ func TestDatasetCorruption(t *testing.T) {
 	}
 	wrong := saved.Root
 	wrong[0] ^= 1
-	if d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &wrong}); err == nil {
+	if d, err := Open(readOnlyConfig(cfg, &wrong)); err == nil {
 		d.Close()
 		t.Fatal("accepted wrong anchor")
 	}
@@ -330,7 +328,7 @@ func TestDatasetCorruption(t *testing.T) {
 			p := filepath.Join(cfg.Directory, path)
 			os.Rename(p, p+".away")
 			defer os.Rename(p+".away", p)
-			if d, err := OpenDataset(cfg.Directory, DatasetOptions{}); err == nil {
+			if d, err := Open(readOnlyConfig(cfg, nil)); err == nil {
 				d.Close()
 				t.Fatal("accepted missing file")
 			}
@@ -348,7 +346,7 @@ func TestDatasetCorruption(t *testing.T) {
 		t.Run("active-"+name, func(t *testing.T) {
 			os.WriteFile(activePath, mutate(append([]byte(nil), active...)), 0600)
 			defer os.WriteFile(activePath, active, 0600)
-			if d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &saved.Root}); err == nil {
+			if d, err := Open(readOnlyConfig(cfg, &saved.Root)); err == nil {
 				d.Close()
 				t.Fatal("accepted corrupt active log")
 			}
@@ -377,14 +375,15 @@ func TestDatasetSaveWaitsForFlush(t *testing.T) {
 	}
 	<-entered
 	result := make(chan error, 1)
-	go func() { _, err := e.SaveDataset(context.Background()); result <- err }()
+	go func() { _, err := e.Checkpoint(context.Background()); result <- err }()
 	select {
 	case err := <-result:
 		t.Fatal("save did not wait for Flush", err)
 	case <-time.After(20 * time.Millisecond):
 	}
-	if _, err := os.Stat(filepath.Join(cfg.Directory, datasetManifestName)); !os.IsNotExist(err) {
-		t.Fatal("published unfinished dataset", err)
+	manifest, err := readManifest(cfg.Directory)
+	if err != nil || manifest.State.TotalRecords != 0 {
+		t.Fatal("published unfinished checkpoint", err)
 	}
 	unblock.Do(func() { close(release) })
 	select {
@@ -395,7 +394,7 @@ func TestDatasetSaveWaitsForFlush(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("save did not resume")
 	}
-	d, err := OpenDataset(cfg.Directory, DatasetOptions{})
+	d, err := Open(readOnlyConfig(cfg, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +415,7 @@ func TestDatasetFrozenBodiesRemainLazilyAuthenticated(t *testing.T) {
 	if _, err := e.AppendBatch(rows); err != nil {
 		t.Fatal(err)
 	}
-	saved, err := e.SaveDataset(context.Background())
+	saved, err := e.Checkpoint(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +428,7 @@ func TestDatasetFrozenBodiesRemainLazilyAuthenticated(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &saved.Root})
+	d, err := Open(readOnlyConfig(cfg, &saved.Root))
 	if err != nil {
 		t.Fatal("open unnecessarily scans historical bodies", err)
 	}

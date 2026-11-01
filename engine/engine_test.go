@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -19,15 +20,31 @@ import (
 
 func testConfig(t testing.TB) Config {
 	cfg := DefaultConfig(t.TempDir())
-	cfg.Memory.MaxRecords = 96
-	cfg.QueueDepth = 2
+	cfg.CreateIfMissing = true
+	cfg.WriteBufferSize = testBufferSize(t, 96)
 	return cfg
+}
+
+func readOnlyConfig(cfg Config, root *model.Digest) Config {
+	cfg.ReadOnly = true
+	cfg.CreateIfMissing, cfg.ErrorIfExists = false, false
+	cfg.ExpectedRoot = root
+	return cfg
+}
+
+func testBufferSize(t testing.TB, records uint64) uint64 {
+	t.Helper()
+	layout, err := bmbtree.MemoryLayoutForRecords(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return layout.Size()
 }
 func TestRolloverSnapshotsAndDiskPublication(t *testing.T) {
 	for _, a := range []model.Algorithm{model.SHA256, model.BLAKE3} {
 		t.Run(fmt.Sprint(a), func(t *testing.T) {
 			cfg := testConfig(t)
-			cfg.Memory.Algorithm = a
+			cfg.Algorithm = a
 			e, err := Open(cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -97,7 +114,7 @@ func TestRolloverSnapshotsAndDiskPublication(t *testing.T) {
 }
 func TestForegroundContinuesAndQueueBackpressure(t *testing.T) {
 	cfg := testConfig(t)
-	cfg.QueueDepth = 1
+	cfg.FlushQueueDepth = 1
 	e, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -212,12 +229,13 @@ func TestWaitCancellationAndFreshDirectory(t *testing.T) {
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(cfg); err == nil {
-		t.Fatal("implicitly reopened existing files")
+	cfg.ErrorIfExists = true
+	if _, err := Open(cfg); !errors.Is(err, os.ErrExist) {
+		t.Fatal("ErrorIfExists did not reject the database", err)
 	}
 	cfg.Directory = filepath.Join(t.TempDir(), "new")
-	cfg.Memory.MaxRecords = 33
+	cfg.WriteBufferSize = testBufferSize(t, 32) - 1
 	if _, err := Open(cfg); err == nil {
-		t.Fatal("invalid component capacity")
+		t.Fatal("accepted undersized write buffer")
 	}
 }

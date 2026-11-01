@@ -22,6 +22,9 @@ func (e *Engine) AppendBatch(rows []model.Record) (written int, err error) {
 	if e.closed {
 		return 0, ErrClosed
 	}
+	if e.cfg.ReadOnly {
+		return 0, ErrReadOnly
+	}
 	if e.appendErr != nil {
 		return 0, e.appendErr
 	}
@@ -44,7 +47,7 @@ func (e *Engine) AppendBatch(rows []model.Record) (written int, err error) {
 		if err := e.FlushError(); err != nil {
 			return written, err
 		}
-		remaining := int(e.cfg.Memory.MaxRecords - e.active.State().RecordCount)
+		remaining := int(e.layout.MaxRecords - e.active.State().RecordCount)
 		end := written + remaining
 		if end > len(rows) {
 			end = len(rows)
@@ -53,7 +56,7 @@ func (e *Engine) AppendBatch(rows []model.Record) (written int, err error) {
 		var nextComponent *componentHandle
 		var nextValues *disktable.ValueFile
 		if end-written == remaining {
-			next, nextComponent, nextValues, err = e.prepare(e.activeComponent.id+1, e.activeComponent.start+e.cfg.Memory.MaxRecords)
+			next, nextComponent, nextValues, err = e.prepare(e.activeComponent.id+1, e.activeComponent.start+e.layout.MaxRecords)
 			if err != nil {
 				return written, err
 			}

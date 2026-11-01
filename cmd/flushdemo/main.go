@@ -17,7 +17,9 @@ import (
 func main() {
 	directory := flag.String("dir", "", "fresh component directory; default creates a temporary directory")
 	count := flag.Int("records", 10000, "number of records")
-	capacity := flag.Uint64("capacity", 1024, "records per component, a multiple of 32")
+	writeBufferSize := flag.Uint64("write-buffer-size", engine.DefaultWriteBufferSize, "single-component index budget in bytes, including reserves")
+	flushQueueDepth := flag.Int("flush-queue-depth", engine.DefaultFlushQueueDepth, "number of waiting Flush jobs")
+	readCacheSize := flag.Uint64("read-cache-size", engine.DefaultReadCacheSize, "shared pinned and LRU page budget in bytes; 0 disables caching")
 	batch := flag.Int("batch", 70, "foreground batch size")
 	algorithm := flag.String("hash", "sha256", "sha256 or blake3")
 	noSync := flag.Bool("no-sync", false, "skip persistence synchronization for experiments")
@@ -33,12 +35,13 @@ func main() {
 		*directory = path
 	}
 	cfg := engine.DefaultConfig(*directory)
-	cfg.Memory.MaxRecords = *capacity
+	cfg.CreateIfMissing, cfg.ErrorIfExists = true, true
+	cfg.WriteBufferSize, cfg.FlushQueueDepth, cfg.ReadCacheSize = *writeBufferSize, *flushQueueDepth, *readCacheSize
 	cfg.Flush.NoSync = *noSync
 	switch *algorithm {
 	case "sha256":
 	case "blake3":
-		cfg.Memory.Algorithm = model.BLAKE3
+		cfg.Algorithm = model.BLAKE3
 	default:
 		log.Fatal("unknown hash")
 	}
@@ -46,6 +49,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	stats := store.Stats()
+	fmt.Printf("write_buffer_size=%d max_records=%d arena_size=%d reserve_size=%d flush_queue_depth=%d read_cache_size=%d\n", stats.WriteBufferSize, stats.ComponentMemory.MaxRecords, stats.ComponentMemory.ArenaSize, stats.ComponentMemory.ReserveSize, stats.FlushQueueDepth, stats.ReadCacheSize)
 	// Return errors through run, so Close also runs if verification fails.
 	err = run(store, *count, *batch)
 	closeErr := store.Close()

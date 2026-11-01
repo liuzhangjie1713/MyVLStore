@@ -7,13 +7,15 @@ import (
 	"VLStore/internal/bmb"
 )
 
-// PageCache is an optional shared budget for unpinned internal pages across
-// disk components. Leaf scans bypass it; per-query boundary reuse is separate.
+// PageCache shares a page-data budget across pinned and LRU internal pages of
+// disk components. Leaf scans, query-local reuse and cache metadata are separate.
 type PageCache struct {
-	mu       sync.Mutex
-	capacity int
-	items    map[cacheKey]*list.Element
-	lru      list.List
+	mu          sync.Mutex
+	capacity    int
+	pinned      map[uint64]int
+	pinnedPages int
+	items       map[cacheKey]*list.Element
+	lru         list.List
 }
 type cacheKey struct {
 	source uint64
@@ -29,7 +31,32 @@ func NewPageCache(pages int) *PageCache {
 	if pages < 0 {
 		pages = 0
 	}
-	return &PageCache{capacity: pages, items: make(map[cacheKey]*list.Element)}
+	return &PageCache{capacity: pages, pinned: make(map[uint64]int), items: make(map[cacheKey]*list.Element)}
+}
+
+// reservePinned makes room before pages are allocated. If a whole level cannot
+// be pinned, its pages can still use the remaining LRU budget on demand.
+func (c *PageCache) reservePinned(source uint64, pages int) bool {
+	if c == nil {
+		return true // standalone tables retain their explicitly unbudgeted policy
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pages > c.capacity-c.pinnedPages {
+		return false
+	}
+	c.pinned[source] += pages
+	c.pinnedPages += pages
+	c.trim()
+	return true
+}
+
+func (c *PageCache) trim() {
+	for len(c.items) > c.capacity-c.pinnedPages {
+		e := c.lru.Back()
+		delete(c.items, e.Value.(cacheItem).key)
+		c.lru.Remove(e)
+	}
 }
 func (c *PageCache) get(key cacheKey) *bmb.Page {
 	if c == nil {
@@ -49,7 +76,7 @@ func (c *PageCache) put(key cacheKey, p *bmb.Page) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.capacity == 0 {
+	if c.capacity == c.pinnedPages {
 		return
 	}
 	if e := c.items[key]; e != nil {
@@ -57,11 +84,7 @@ func (c *PageCache) put(key cacheKey, p *bmb.Page) {
 		return
 	}
 	c.items[key] = c.lru.PushFront(cacheItem{key, p})
-	if len(c.items) > c.capacity {
-		e := c.lru.Back()
-		delete(c.items, e.Value.(cacheItem).key)
-		c.lru.Remove(e)
-	}
+	c.trim()
 }
 func (c *PageCache) removeSource(id uint64) {
 	if c == nil {
@@ -69,6 +92,8 @@ func (c *PageCache) removeSource(id uint64) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.pinnedPages -= c.pinned[id]
+	delete(c.pinned, id)
 	for k, e := range c.items {
 		if k.source == id {
 			delete(c.items, k)
@@ -76,11 +101,13 @@ func (c *PageCache) removeSource(id uint64) {
 		}
 	}
 }
+
+// Bytes returns resident pinned and LRU page data, excluding cache metadata.
 func (c *PageCache) Bytes() int {
 	if c == nil {
 		return 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.items) * bmb.PageBytes
+	return (c.pinnedPages + len(c.items)) * bmb.PageBytes
 }

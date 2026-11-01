@@ -62,6 +62,9 @@ func (e *Engine) flushBarrierLocked(ctx context.Context) (<-chan error, error) {
 	if e.closed {
 		return nil, ErrClosed
 	}
+	if e.cfg.ReadOnly {
+		return nil, ErrReadOnly
+	}
 	if e.appendErr != nil {
 		return nil, e.appendErr
 	}

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,19 +20,12 @@ import (
 	"VLStore/model"
 )
 
-var ErrClosed = errors.New("engine is closed")
-
-type Config struct {
-	Directory  string
-	Memory     memtable.Config
-	QueueDepth int
-	Flush      disktable.FlushOptions
-	Index      index.Factory // nil selects MMR; also supply its verifier to remote clients
-}
-
-func DefaultConfig(directory string) Config {
-	return Config{Directory: directory, Memory: memtable.DefaultConfig(), QueueDepth: 2}
-}
+var (
+	ErrClosed      = errors.New("engine is closed")
+	ErrReadOnly    = errors.New("engine is read-only")
+	ErrLocked      = errors.New("database already has a writer")
+	ErrUncommitted = errors.New("database contains files or log data beyond its checkpoint")
+)
 
 type published struct {
 	view component.Snapshot
@@ -54,6 +46,9 @@ type flushFunc func(context.Context, string, *bmbtree.View, *disktable.ValueFile
 type Engine struct {
 	mu                              sync.Mutex
 	cfg                             Config
+	layout                          bmbtree.MemoryLayout
+	lock                            *os.File
+	savedRoot                       model.Digest
 	active                          *bmbtree.Tree
 	activeComponent                 *componentHandle
 	activeValues                    *disktable.ValueFile
@@ -77,43 +72,88 @@ type Engine struct {
 	closeErr                        error
 }
 
-// Open starts a fresh experiment directory. OpenDataset reads a saved dataset.
-func Open(cfg Config) (*Engine, error) {
-	if err := cfg.Memory.Validate(); err != nil {
+// Open creates or reopens a database according to Config. Writable reopen
+// requires a complete checkpoint, as published by Checkpoint or a successful Close.
+func Open(cfg Config) (_ *Engine, err error) {
+	layout, err := bmbtree.MemoryLayoutForSize(cfg.WriteBufferSize)
+	if err != nil {
 		return nil, err
 	}
-	if cfg.Directory == "" || cfg.QueueDepth < 1 || cfg.Memory.MaxRecords > bmbtree.MaxRecords || cfg.Memory.MaxRecords%bmbtree.Capacity != 0 || cfg.Flush.ReadOptions.InternalCache > disktable.CacheNone || cfg.Flush.ReadOptions.ExpectedRoot != nil {
+	algorithm := cfg.Algorithm
+	if algorithm == 0 {
+		algorithm = model.SHA256
+	}
+	memory := memtable.Config{Algorithm: algorithm, MaxRecords: layout.MaxRecords, ValueHashWorkers: cfg.ValueHashWorkers}
+	if err := memory.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.Directory == "" || cfg.FlushQueueDepth < 1 {
 		return nil, errors.New("invalid engine configuration")
 	}
-	if err := os.MkdirAll(cfg.Directory, 0700); err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(cfg.Directory)
+	cfg.Flush.ReadOptions, err = budgetReadOptions(cfg.ReadCacheSize, cfg.Flush.ReadOptions)
 	if err != nil {
 		return nil, err
 	}
-	for _, entry := range entries {
-		if entry.Name() == datasetManifestName || strings.HasSuffix(entry.Name(), ".vlog") || strings.Contains(entry.Name(), ".idx") {
-			return nil, errors.New("engine requires a fresh component directory")
+	e := &Engine{cfg: cfg, layout: layout, done: make(chan struct{}), flush: disktable.FlushBMB}
+	opened := false
+	defer func() {
+		if !opened {
+			err = errors.Join(err, e.closeFiles())
+		}
+	}()
+	if cfg.CreateIfMissing && !cfg.ReadOnly {
+		if err := os.MkdirAll(cfg.Directory, 0700); err != nil {
+			return nil, err
 		}
 	}
-	e := &Engine{cfg: cfg, jobs: make(chan flushJob, cfg.QueueDepth), done: make(chan struct{}), flush: disktable.FlushBMB}
-
-	tree, c, values, err := e.prepare(1, 0)
-	if err != nil {
-		return nil, err
+	if !cfg.ReadOnly {
+		e.lock, err = lockDirectory(cfg.Directory)
+		if err != nil {
+			return nil, err
+		}
 	}
-	directory, verifier, err := newIndex(cfg.Index, cfg.Memory.Algorithm)
-	if err != nil {
-		values.Close()
-		os.Remove(filepath.Join(cfg.Directory, "000001.vlog"))
+	manifest, err := readManifest(cfg.Directory)
+	if err == nil {
+		if cfg.ErrorIfExists {
+			return nil, fmt.Errorf("database exists: %w", os.ErrExist)
+		}
+		if err := e.restore(manifest); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	} else {
+		if !cfg.CreateIfMissing || cfg.ReadOnly {
+			return nil, fmt.Errorf("database checkpoint is missing: %w", os.ErrNotExist)
+		}
+		if cfg.ExpectedRoot != nil {
+			return nil, errors.New("ExpectedRoot requires an existing database")
+		}
+		if err := checkComponentFiles(cfg.Directory, 0, false); err != nil {
+			return nil, err
+		}
+		e.cfg.Algorithm = algorithm
+		e.index, e.verifier, err = newIndex(cfg.Index, algorithm)
+		if err != nil {
+			return nil, err
+		}
+		e.active, e.activeComponent, e.activeValues, err = e.prepare(1, 0)
+		if err != nil {
+			return nil, err
+		}
+		e.files = append(e.files, e.activeValues)
+		e.publish()
+		if _, err := e.saveCheckpointLocked(context.Background()); err != nil {
+			return nil, err
+		}
 	}
-	e.active, e.activeComponent, e.activeValues = tree, c, values
-	e.files = append(e.files, values)
-	e.index, e.verifier = directory, verifier
-	e.publish()
-	go e.run()
+	if cfg.ReadOnly {
+		close(e.done)
+	} else {
+		e.jobs = make(chan flushJob, cfg.FlushQueueDepth)
+		go e.run()
+	}
+	opened = true
 	return e, nil
 }
 
@@ -123,7 +163,8 @@ func (e *Engine) prepare(id, start uint64) (*bmbtree.Tree, *componentHandle, *di
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	tree, err := bmbtree.New(id, start, e.cfg.Memory, values)
+	memory := memtable.Config{Algorithm: e.cfg.Algorithm, MaxRecords: e.layout.MaxRecords, ValueHashWorkers: e.cfg.ValueHashWorkers}
+	tree, err := bmbtree.New(id, start, memory, values)
 	if err != nil {
 		values.Close()
 		os.Remove(path)
@@ -182,22 +223,26 @@ func (e *Engine) Components() []ComponentSnapshot {
 	return out
 }
 
-// Close drains full-component flushes, then closes files. Callers must stop
-// readers first. A partial tail stays an in-memory component, not a frozen idx.
+// Close stops writes, drains Flushes and saves the latest checkpoint before
+// closing files and releasing the writer lock. Callers must stop readers first.
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		e.mu.Lock()
 		e.closed = true
-		close(e.jobs)
+		if !e.cfg.ReadOnly {
+			close(e.jobs)
+		}
 		e.mu.Unlock()
 		<-e.done
 		e.closeErr = errors.Join(e.FlushError(), e.appendErr)
-		for _, table := range e.disks {
-			e.closeErr = errors.Join(e.closeErr, table.Close())
+		if !e.cfg.ReadOnly && e.closeErr == nil {
+			if e.State().Root != e.savedRoot {
+				_, e.closeErr = e.saveCheckpointLocked(context.Background())
+			} else if !e.cfg.Flush.NoSync {
+				e.closeErr = e.activeValues.Sync()
+			}
 		}
-		for _, file := range e.files {
-			e.closeErr = errors.Join(e.closeErr, file.Close())
-		}
+		e.closeErr = errors.Join(e.closeErr, e.closeFiles())
 		e.mu.Lock()
 		e.active = nil
 		e.activeComponent = nil
@@ -212,8 +257,27 @@ func (e *Engine) Close() error {
 	return e.closeErr
 }
 
+// Opening failures use this directly so partially restored state is never saved.
+func (e *Engine) closeFiles() error {
+	var err error
+	for _, table := range e.disks {
+		err = errors.Join(err, table.Close())
+	}
+	for _, file := range e.files {
+		err = errors.Join(err, file.Close())
+	}
+	if e.lock != nil {
+		err = errors.Join(err, e.lock.Close())
+		e.lock = nil
+	}
+	return err
+}
+
 // Stats exposes pipeline counters, not process memory or physical device I/O.
 type Stats struct {
+	WriteBufferSize, ReadCacheSize, ReadCacheUsed                   uint64
+	FlushQueueDepth                                                 int
+	ComponentMemory                                                 bmbtree.MemoryLayout
 	Index                                                           index.Stats // implementation-independent commitment counters
 	QueuedJobs, DiskComponents, FrozenMemoryComponents              int
 	Flushes                                                         uint64
@@ -222,7 +286,13 @@ type Stats struct {
 }
 
 func (e *Engine) Stats() Stats {
-	s := Stats{QueuedJobs: len(e.jobs), Flushes: e.flushes.Load(), FlushTime: time.Duration(e.flushNanos.Load()), QueueWait: time.Duration(e.queueNanos.Load())}
+	s := Stats{
+		WriteBufferSize: e.cfg.WriteBufferSize, ReadCacheSize: e.cfg.ReadCacheSize,
+		ReadCacheUsed:   uint64(e.cfg.Flush.ReadOptions.Cache.Bytes()),
+		FlushQueueDepth: e.cfg.FlushQueueDepth, ComponentMemory: e.layout,
+		QueuedJobs: len(e.jobs), Flushes: e.flushes.Load(),
+		FlushTime: time.Duration(e.flushNanos.Load()), QueueWait: time.Duration(e.queueNanos.Load()),
+	}
 	if view := e.Snapshot(); view != nil {
 		stats := view.index.Stats()
 		s.Index = stats

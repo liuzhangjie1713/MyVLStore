@@ -2,7 +2,7 @@
 
 VLStore 是面向严格有序可信日志的 Go 存储引擎研究原型，包含可替换组件索引、
 分页 BMB+Tree 内存组件、复用页面与证明算法的磁盘组件，以及引擎协调层。
-支持可验证查询、一致性证明、后台 Flush 和保存数据集后只读重开。
+支持可验证查询、一致性证明、后台 Flush，以及正常关闭后重开并继续追加。
 
 完整架构、协议、文件格式和实验口径见 **[VLStore 设计方案](doc/VLStore设计方案.md)**。
 
@@ -28,16 +28,24 @@ VLStore 是面向严格有序可信日志的 Go 存储引擎研究原型，包�
 ```bash
 make check
 go run ./cmd/bmbdemo -records 1024 -batch 17 -hash blake3
-go run ./cmd/flushdemo -records 320 -capacity 96 -batch 70 -hash sha256
-go run ./cmd/datasetdemo -mode build -dir /tmp/vlstore-dataset -records 320 -capacity 96
+go run ./cmd/flushdemo -records 320 -write-buffer-size 32768 -batch 70 -hash sha256
+go run ./cmd/datasetdemo -mode build -dir /tmp/vlstore-dataset -records 320 -write-buffer-size 32768
+go run ./cmd/datasetdemo -mode append -dir /tmp/vlstore-dataset -records 100
 go run ./cmd/datasetdemo -mode read -dir /tmp/vlstore-dataset -lo 120 -hi 620
 ```
 
-目录应为新的实验目录。独立认证时，在 read 传入 `-root <可信写者保留的根>`。
-SaveDataset 显式保存，Close 不自动保存；重开后只读，不提供崩溃自动恢复或续写。
+build 使用新的实验目录，append 续写已有库。独立认证时，在 read 传入 `-root <可信写者保留的根>`。
+统一使用 `engine.Open(cfg)`：`CreateIfMissing` 控制缺失时创建，`ErrorIfExists` 控制已有库报错，
+二者默认 false；`ReadOnly=true` 打开已保存状态。`Checkpoint(ctx)` 显式保存，正常 `Close` 自动保存最新状态。
+可写打开要求完整检查点；异常残留返回错误并保留文件，原型不提供自动崩溃修复。可写目录锁当前使用 Linux flock。
+
+引擎通过 `WriteBufferSize`、`FlushQueueDepth`、`ReadCacheSize` 配置资源，默认分别为
+64MiB、2、64MiB。写缓冲预算推导单组件容量 K（32 的倍数），读缓存预算由所有
+磁盘组件的固定内部页和 LRU 共享。演示程序对应 `-write-buffer-size`、
+`-flush-queue-depth`、`-read-cache-size`，大小以字节计；上例使用较小预算以展示组件切换。
 
 组件索引默认 MMR，可通过 engine.Config.Index 注入其他实现；客户端匹配设置
-engine.Verifier.Index，数据集重开匹配设置 engine.DatasetOptions.Index。
+engine.Verifier.Index，重开时继续通过 engine.Config.Index 匹配实现。
 可信根及实现选择由调用方独立确定。
 
 运行 make bench-smoke 检查基准入口；正式实验固定条件并重复取样。

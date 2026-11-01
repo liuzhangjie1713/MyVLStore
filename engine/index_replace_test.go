@@ -125,7 +125,7 @@ func TestReplaceComponentIndexThroughSaveAndReopen(t *testing.T) {
 	for _, a := range []model.Algorithm{model.SHA256, model.BLAKE3} {
 		cfg := testConfig(t)
 		cfg.Index = flatFactory{}
-		cfg.Memory.Algorithm = a
+		cfg.Algorithm = a
 		e, err := Open(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -139,7 +139,7 @@ func TestReplaceComponentIndexThroughSaveAndReopen(t *testing.T) {
 		if _, err = e.AppendBatch(rows[70:]); err != nil {
 			t.Fatal(err)
 		}
-		state, err := e.SaveDataset(context.Background())
+		state, err := e.Checkpoint(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,11 +172,14 @@ func TestReplaceComponentIndexThroughSaveAndReopen(t *testing.T) {
 		if err := e.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if d, err := OpenDataset(cfg.Directory, DatasetOptions{ExpectedRoot: &state.Root}); err == nil {
+		reader := readOnlyConfig(cfg, &state.Root)
+		reader.Index = nil
+		if d, err := Open(reader); err == nil {
 			d.Close()
 			t.Fatal("selected scheme from untrusted manifest")
 		}
-		d, err := OpenDataset(cfg.Directory, DatasetOptions{Index: flatFactory{}, ExpectedRoot: &state.Root})
+		reader.Index = flatFactory{}
+		d, err := Open(reader)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -227,7 +230,7 @@ func TestIndexFailurePreservesPublishedPrefix(t *testing.T) {
 	if _, err := e.AppendBatch(rows[70:]); !errors.Is(err, errIndexAppend) {
 		t.Fatal(err)
 	}
-	if _, err := e.SaveDataset(context.Background()); !errors.Is(err, errIndexAppend) {
+	if _, err := e.Checkpoint(context.Background()); !errors.Is(err, errIndexAppend) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(cfg.Directory, "000002.vlog")); !errors.Is(err, os.ErrNotExist) {

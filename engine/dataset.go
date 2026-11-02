@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"VLStore/component"
 	"VLStore/disktable"
 	"VLStore/memtable"
 	"VLStore/memtable/bmbtree"
@@ -18,7 +19,7 @@ import (
 )
 
 const datasetManifestName = "dataset.json"
-const datasetVersion = 1
+const datasetVersion = 2
 
 // The full frozen directory is implied by State and numbered file names.
 // Only the active log needs an explicit end to exclude later unsaved appends.
@@ -59,7 +60,7 @@ func (e *Engine) saveCheckpointLocked(ctx context.Context) (State, error) {
 		return State{}, err
 	}
 	if !e.cfg.Flush.NoSync {
-		if err := e.activeValues.Sync(); err != nil {
+		if err := e.syncLogs(); err != nil {
 			return State{}, err
 		}
 	}
@@ -136,12 +137,15 @@ func readManifest(directory string) (datasetManifest, error) {
 	return manifest, nil
 }
 
-// restore reconstructs the saved state. Writable reopen accepts only the exact
-// saved boundary; read-only opens can inspect that prefix while a writer grows it.
+// restore authenticates the saved state before any tail recovery. Read-only
+// opens fix this prefix even while a writer grows the logs beyond it.
 func (e *Engine) restore(manifest datasetManifest) error {
 	state := manifest.State
-	if manifest.Version != datasetVersion {
+	if manifest.Version != datasetVersion && manifest.Version != 1 {
 		return errors.New("unsupported dataset version")
+	}
+	if manifest.Version == 1 && !e.cfg.ReadOnly {
+		return ErrLegacyReadOnly
 	}
 	if e.cfg.Algorithm != 0 && e.cfg.Algorithm != state.Algorithm {
 		return errors.New("hash algorithm does not match the saved database")
@@ -177,25 +181,43 @@ func (e *Engine) restore(manifest datasetManifest) error {
 	if manifest.ActiveLogEnd < disktable.ValueFileHeaderBytes || state.ActiveState.RecordCount == 0 && manifest.ActiveLogEnd != disktable.ValueFileHeaderBytes {
 		return model.ErrRecord
 	}
-	if !e.cfg.ReadOnly {
-		if err := checkComponentFiles(e.cfg.Directory, state.ActiveState.ComponentID, true); err != nil {
-			return err
-		}
-	}
 	var lastKey model.Key
+	var repairs []flushJob
 	for i := uint64(0); i < state.FrozenCount(); i++ {
 		base := filepath.Join(e.cfg.Directory, fmt.Sprintf("%06d", i+1))
-		values, err := disktable.OpenReadOnlyValueFile(base + ".vlog")
+		openValues := disktable.OpenReadOnlyValueFile
+		if !e.cfg.ReadOnly {
+			openValues = disktable.OpenExistingValueFile
+		}
+		values, err := openValues(base + ".vlog")
 		if err != nil {
 			return err
 		}
 		e.files = append(e.files, values)
+		if values.Framed() != (manifest.Version == datasetVersion) {
+			return disktable.ErrCorruptLog
+		}
 		table, err := disktable.OpenBMB(base+".idx", values, e.cfg.Flush.ReadOptions)
+		if err != nil && e.cfg.ReadOnly {
+			return err
+		}
+		var view component.Snapshot
+		var frozen *bmbtree.View
+		if err == nil {
+			e.disks = append(e.disks, table)
+			view = table.Snapshot()
+		} else {
+			tree, err := e.restoreTree(values, i+1, i*state.MaxCompRecords, values.Size(), state.MaxCompRecords)
+			if err != nil {
+				return err
+			}
+			view, frozen = tree.Snapshot(), tree.AcquireView()
+		}
+		cp, err := localState(view.Checkpoint())
 		if err != nil {
 			return err
 		}
-		e.disks = append(e.disks, table)
-		desc, err := frozenDescriptor(i, table.State(), state)
+		desc, err := frozenDescriptor(i, cp, state)
 		if err != nil {
 			return err
 		}
@@ -204,7 +226,10 @@ func (e *Engine) restore(manifest datasetManifest) error {
 		}
 		lastKey = desc.MaxKey
 		c := &componentHandle{id: desc.ComponentID, start: desc.StartSeq}
-		c.current.Store(&published{view: table.Snapshot(), disk: true})
+		c.current.Store(&published{view: view, disk: frozen == nil})
+		if frozen != nil {
+			repairs = append(repairs, flushJob{component: c, frozen: frozen, values: values})
+		}
 		e.frozen = append(e.frozen, c)
 		if err := e.index.Append(desc); err != nil {
 			return err
@@ -222,8 +247,8 @@ func (e *Engine) restore(manifest datasetManifest) error {
 		return err
 	}
 	e.files = append(e.files, values)
-	if !e.cfg.ReadOnly && values.Size() != manifest.ActiveLogEnd {
-		return ErrUncommitted
+	if values.Framed() != (manifest.Version == datasetVersion) {
+		return disktable.ErrCorruptLog
 	}
 	memory := memtable.Config{Algorithm: state.Algorithm, MaxRecords: state.MaxCompRecords, ValueHashWorkers: e.cfg.ValueHashWorkers}
 	e.active, err = bmbtree.New(state.ActiveState.ComponentID, state.ActiveState.StartSeq, memory, values)
@@ -242,6 +267,12 @@ func (e *Engine) restore(manifest datasetManifest) error {
 	e.lastKey, e.haveKey = state.MaxKey, state.TotalRecords > 0
 	e.savedRoot = state.Root
 	e.publish()
+	// Only repair derived files after authenticating the complete saved state.
+	for _, repair := range repairs {
+		if err := e.recoverFrozen(repair); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

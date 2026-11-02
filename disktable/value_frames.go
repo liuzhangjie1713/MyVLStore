@@ -1,0 +1,201 @@
+package disktable
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"io"
+
+	"VLStore/model"
+)
+
+const FragmentHeaderBytes = 64
+
+// MaxBatchBytes bounds recovery allocations and the encoded body of one batch.
+// Fragment headers are additional. It does not limit the database size.
+const MaxBatchBytes = 64 << 20
+
+var ErrCorruptLog = errors.New("corrupt batch value log")
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// BatchFragment identifies one component-local part of a logical batch. First
+// is a record offset within that batch; First==0 starts it, and First+len(Rows)
+// ==Count ends it. The complete sequence, not any individual fragment, commits.
+type BatchFragment struct {
+	Start, Count, First uint64
+	End                 uint64
+	Rows                []model.Record
+	Refs                []model.RecordRef
+}
+
+func (s *ValueFile) AppendFragment(start, count, first uint64, rows []model.Record) ([]model.RecordRef, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.framed || s.appendErr != nil {
+		return nil, errors.Join(ErrCorruptLog, s.appendErr)
+	}
+	if len(rows) == 0 || first >= count || uint64(len(rows)) > count-first || count > MaxBatchBytes/model.RecordHeaderBytes || start > ^uint64(0)-count {
+		return nil, model.ErrRecord
+	}
+	var size uint64
+	crc := crc32.New(castagnoli)
+	var recordHeader [model.RecordHeaderBytes]byte
+	for _, row := range rows {
+		if uint64(len(row.Value)) > MaxBatchBytes || size+model.RecordHeaderBytes+uint64(len(row.Value)) > MaxBatchBytes {
+			return nil, model.ErrRecord
+		}
+		size += model.RecordHeaderBytes + uint64(len(row.Value))
+		model.EncodeRecordHeader(recordHeader[:], row)
+		crc.Write(recordHeader[:])
+		crc.Write(row.Value)
+	}
+	if s.offset > uint64(1<<63-1)-FragmentHeaderBytes-size {
+		return nil, model.ErrRecord
+	}
+	var header [FragmentHeaderBytes]byte
+	copy(header[:4], "VLB2")
+	for i, n := range []uint64{start, count, first, uint64(len(rows)), size} {
+		binary.BigEndian.PutUint64(header[8+i*8:], n)
+	}
+	binary.BigEndian.PutUint32(header[48:52], crc.Sum32())
+	binary.BigEndian.PutUint32(header[4:8], crc32.Checksum(header[8:], castagnoli))
+	refs := make([]model.RecordRef, len(rows))
+	buf := make([]byte, 0, min(ReadChunkBytes, int(size)+FragmentHeaderBytes))
+	end := s.offset
+	flush := func() error {
+		n, err := s.file.WriteAt(buf, int64(end))
+		end += uint64(n)
+		if err == nil && n != len(buf) {
+			err = io.ErrShortWrite
+		}
+		buf = buf[:0]
+		return err
+	}
+	write := func(data []byte) error {
+		for len(data) > 0 {
+			n := min(len(data), cap(buf)-len(buf))
+			buf = append(buf, data[:n]...)
+			data = data[n:]
+			if len(buf) == cap(buf) {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	rollback := func(err error) ([]model.RecordRef, error) {
+		if truncateErr := s.file.Truncate(int64(s.offset)); truncateErr != nil {
+			s.appendErr = errors.Join(err, truncateErr)
+		}
+		return nil, errors.Join(err, s.appendErr)
+	}
+	if err := write(header[:]); err != nil {
+		return rollback(err)
+	}
+	offset := s.offset + FragmentHeaderBytes
+	for i, row := range rows {
+		model.EncodeRecordHeader(recordHeader[:], row)
+		if err := write(recordHeader[:]); err != nil {
+			return rollback(err)
+		}
+		if err := write(row.Value); err != nil {
+			return rollback(err)
+		}
+		refs[i] = model.RecordRef{Offset: offset, Size: model.RecordHeaderBytes + uint64(len(row.Value))}
+		offset += refs[i].Size
+	}
+	if len(buf) > 0 {
+		if err := flush(); err != nil {
+			return rollback(err)
+		}
+	}
+	s.offset = end
+	s.size.Store(end)
+	return refs, nil
+}
+
+// ReadFragment validates both CRCs before returning rows. Recovery reads are
+// deliberately excluded from query IOStats. EOF denotes an absent fragment;
+// UnexpectedEOF denotes a torn suffix. A CRC mismatch is corruption, not EOF.
+func (s *ValueFile) ReadFragment(ctx context.Context, offset uint64) (BatchFragment, error) {
+	var f BatchFragment
+	if err := ctx.Err(); err != nil {
+		return f, err
+	}
+	if !s.framed || offset < ValueFileHeaderBytes || offset > s.Size() {
+		return f, ErrCorruptLog
+	}
+	var header [FragmentHeaderBytes]byte
+	n, err := s.file.ReadAt(header[:], int64(offset))
+	if n != len(header) {
+		if err != nil && !errors.Is(err, io.EOF) {
+			return f, err
+		}
+		if n == 0 {
+			return f, io.EOF
+		}
+		return f, io.ErrUnexpectedEOF
+	}
+	if string(header[:4]) != "VLB2" || binary.BigEndian.Uint32(header[4:8]) != crc32.Checksum(header[8:], castagnoli) {
+		return f, ErrCorruptLog
+	}
+	f.Start = binary.BigEndian.Uint64(header[8:16])
+	f.Count = binary.BigEndian.Uint64(header[16:24])
+	f.First = binary.BigEndian.Uint64(header[24:32])
+	count := binary.BigEndian.Uint64(header[32:40])
+	size := binary.BigEndian.Uint64(header[40:48])
+	if f.Count == 0 || f.Count > MaxBatchBytes/model.RecordHeaderBytes || f.Start > ^uint64(0)-f.Count || f.First >= f.Count || count == 0 || count > f.Count-f.First || size > MaxBatchBytes || count > size/model.RecordHeaderBytes {
+		return f, ErrCorruptLog
+	}
+	f.End = offset + FragmentHeaderBytes + size
+	if f.End < offset || f.End > s.Size() {
+		return f, io.ErrUnexpectedEOF
+	}
+	data := make([]byte, int(size))
+	if _, err := s.file.ReadAt(data, int64(offset)+FragmentHeaderBytes); err != nil {
+		return f, err
+	}
+	if crc32.Checksum(data, castagnoli) != binary.BigEndian.Uint32(header[48:52]) {
+		return f, ErrCorruptLog
+	}
+	f.Rows = make([]model.Record, 0, int(count))
+	f.Refs = make([]model.RecordRef, 0, int(count))
+	for pos := uint64(0); uint64(len(f.Rows)) < count; {
+		if size-pos < model.RecordHeaderBytes {
+			return BatchFragment{}, ErrCorruptLog
+		}
+		length := model.RecordHeaderBytes + uint64(binary.BigEndian.Uint32(data[pos+16:pos+20]))
+		if length > size-pos {
+			return BatchFragment{}, ErrCorruptLog
+		}
+		row, err := model.ParseRecord(data[pos : pos+length : pos+length])
+		if err != nil {
+			return BatchFragment{}, ErrCorruptLog
+		}
+		f.Rows = append(f.Rows, row)
+		f.Refs = append(f.Refs, model.RecordRef{Offset: offset + FragmentHeaderBytes + pos, Size: length})
+		pos += length
+		if uint64(len(f.Rows)) == count && pos != size {
+			return BatchFragment{}, ErrCorruptLog
+		}
+	}
+	return f, nil
+}
+
+// Truncate is used only by the exclusive recovery writer, before readers exist.
+func (s *ValueFile) Truncate(end uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if end < ValueFileHeaderBytes || end > s.offset {
+		return model.ErrRecord
+	}
+	if err := s.file.Truncate(int64(end)); err != nil {
+		return err
+	}
+	s.offset = end
+	s.size.Store(end)
+	s.appendErr = nil
+	return nil
+}

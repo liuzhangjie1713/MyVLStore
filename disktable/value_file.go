@@ -15,11 +15,12 @@ import (
 	"VLStore/model"
 )
 
-// ValueFile contains a versioned file header and [Key(16) | ValueLength(4) |
-// Value] records. It doubles as the replay source for a saved active component.
-// There are no on-disk batch headers or per-batch durability acknowledgements.
+// ValueFile stores [Key(16) | ValueLength(4) | Value] records. V1 is the legacy
+// unframed component store; V2 groups records into checksummed batch fragments.
+// References address records, not frame metadata. The engine owns commits.
 const ValueFileHeaderBytes = 8
 const valueFileMagic = "VLSVLG01"
+const batchValueFileMagic = "VLSVLG02"
 
 type ValueFile struct {
 	mu        sync.Mutex
@@ -27,11 +28,12 @@ type ValueFile struct {
 	offset    uint64
 	size      atomic.Uint64
 	appendErr error // a failed rollback prevents subsequent appends
+	framed    bool
 	readCalls atomic.Uint64
 	readBytes atomic.Uint64
 }
 
-func openValueFile(path string, flags int, initialize bool) (*ValueFile, error) {
+func openValueFile(path string, flags int, initialize bool, framed bool) (*ValueFile, error) {
 	f, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
 		return nil, err
@@ -47,7 +49,11 @@ func openValueFile(path string, flags int, initialize bool) (*ValueFile, error) 
 		return nil, err
 	}
 	if info.Size() == 0 && initialize {
-		if n, err := f.WriteAt([]byte(valueFileMagic), 0); err != nil {
+		magic := valueFileMagic
+		if framed {
+			magic = batchValueFileMagic
+		}
+		if n, err := f.WriteAt([]byte(magic), 0); err != nil {
 			return nil, err
 		} else if n != ValueFileHeaderBytes {
 			return nil, io.ErrShortWrite
@@ -61,36 +67,46 @@ func openValueFile(path string, flags int, initialize bool) (*ValueFile, error) 
 	if _, err := f.ReadAt(header[:], 0); err != nil {
 		return nil, err
 	}
-	if string(header[:]) != valueFileMagic {
+	if string(header[:]) != valueFileMagic && string(header[:]) != batchValueFileMagic {
 		return nil, errors.New("unsupported value file format")
 	}
-	s := &ValueFile{file: f, offset: uint64(info.Size())}
+	s := &ValueFile{file: f, offset: uint64(info.Size()), framed: string(header[:]) == batchValueFileMagic}
 	s.size.Store(s.offset)
 	ok = true
 	return s, nil
 }
 
 func OpenValueFile(path string) (*ValueFile, error) {
-	return openValueFile(path, os.O_CREATE|os.O_RDWR, true)
+	return openValueFile(path, os.O_CREATE|os.O_RDWR, true, false)
 }
 func OpenReadOnlyValueFile(path string) (*ValueFile, error) {
-	return openValueFile(path, os.O_RDONLY, false)
+	return openValueFile(path, os.O_RDONLY, false, false)
 }
 
 // OpenExistingValueFile opens an existing log for appends without creating a
-// missing file. The engine must validate its end against the saved checkpoint.
+// missing file. The engine must validate its checkpoint and recover any suffix.
 func OpenExistingValueFile(path string) (*ValueFile, error) {
-	return openValueFile(path, os.O_RDWR, false)
+	return openValueFile(path, os.O_RDWR, false, false)
 }
 func CreateValueFile(path string) (*ValueFile, error) {
-	return openValueFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, true)
+	return openValueFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, true, false)
 }
+
+// CreateBatchValueFile creates the framed log used by atomic engine batches.
+func CreateBatchValueFile(path string) (*ValueFile, error) {
+	return openValueFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, true, true)
+}
+
+func (s *ValueFile) Framed() bool { return s.framed }
 func (s *ValueFile) Close() error { return s.file.Close() }
 func (s *ValueFile) Size() uint64 { return s.size.Load() }
 
 // AppendBatch uses bounded sequential writes. A failed write rolls back to the
 // previous published end; no partial batch becomes available to the index.
 func (s *ValueFile) AppendBatch(rows []model.Record) ([]model.RecordRef, error) {
+	if s.framed {
+		return nil, errors.New("framed value logs require AppendFragment")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.appendErr != nil {
@@ -213,6 +229,24 @@ func (s *ValueFile) Read(ref model.RecordRef) (model.Record, error) {
 func (s *ValueFile) Scan(ctx context.Context, end uint64, consume func(model.Record, model.RecordRef) error) error {
 	if end < ValueFileHeaderBytes || end > s.size.Load() || consume == nil {
 		return model.ErrRecord
+	}
+	if s.framed {
+		for offset := uint64(ValueFileHeaderBytes); offset < end; {
+			fragment, err := s.ReadFragment(ctx, offset)
+			if err != nil {
+				return err
+			}
+			if fragment.End > end {
+				return io.ErrUnexpectedEOF
+			}
+			for i, row := range fragment.Rows {
+				if err := consume(row, fragment.Refs[i]); err != nil {
+					return err
+				}
+			}
+			offset = fragment.End
+		}
+		return ctx.Err()
 	}
 	reader := bufio.NewReaderSize(io.NewSectionReader(s.file, ValueFileHeaderBytes, int64(end-ValueFileHeaderBytes)), ReadChunkBytes)
 	offset := uint64(ValueFileHeaderBytes)

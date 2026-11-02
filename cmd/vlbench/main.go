@@ -11,13 +11,14 @@ import (
 )
 
 type options struct {
-	Directory string
-	Output    string
-	Profile   string
-	Records   uint64
-	Batch     int
-	ValueSize int
-	Seed      uint64
+	Directory  string
+	Output     string
+	Profile    string
+	Records    uint64
+	Batch      int
+	ValueSize  int
+	Seed       uint64
+	SyncWrites bool
 }
 
 func main() {
@@ -46,6 +47,7 @@ func run(args []string) error {
 		fs.IntVar(&o.Batch, "batch", 100, "records per AppendBatch")
 		fs.IntVar(&o.ValueSize, "value-size", 128, "value bytes")
 		fs.Uint64Var(&o.Seed, "seed", 17, "deterministic input seed")
+		fs.BoolVar(&o.SyncWrites, "sync-writes", false, "wait for durable logs before each atomic batch returns")
 	case "verify":
 		fs.StringVar(&input, "input", "", "trusted build result from another process")
 	case "point":

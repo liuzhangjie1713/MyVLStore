@@ -2,7 +2,7 @@
 
 VLStore 是面向严格有序可信日志的 Go 存储引擎研究原型，包含可替换组件索引、
 分页 BMB+Tree 内存组件、复用页面与证明算法的磁盘组件，以及引擎协调层。
-支持可验证查询、一致性证明、后台 Flush，以及正常关闭后重开并继续追加。
+支持可验证查询、一致性证明、原子批次、可选同步确认、后台 Flush 和崩溃尾部恢复。
 
 完整架构、协议、文件格式和实验口径见 **[VLStore 设计方案](doc/VLStore设计方案.md)**。
 论文实验规划、指标定义及套件建设顺序见 **[实验套件方案](doc/实验套件方案.md)**。
@@ -39,7 +39,13 @@ go run ./cmd/datasetdemo -mode read -dir /tmp/vlstore-dataset -lo 120 -hi 620
 build 使用新的实验目录，append 续写已有库。独立认证时，在 read 传入 `-root <可信写者保留的根>`。
 统一使用 `engine.Open(cfg)`：`CreateIfMissing` 控制缺失时创建，`ErrorIfExists` 控制已有库报错，
 二者默认 false；`ReadOnly=true` 打开已保存状态。`Checkpoint(ctx)` 显式保存，正常 `Close` 自动保存最新状态。
-可写打开要求完整检查点；异常残留返回错误并保留文件，原型不提供自动崩溃修复。可写目录锁当前使用 Linux flock。
+新库可写打开时，从检查点继续恢复完整批次并舍弃末尾未完成批次；校验损坏报错。
+可写目录锁当前使用 Linux flock。旧 dataset v1 / VLSVLG01 数据保留只读支持，续写需重建。
+
+`AppendBatch(rows)` 原子可见，默认不逐批同步；`AppendBatchWithOptions(rows, engine.WriteOptions{Sync: true})`
+在成功返回前同步覆盖本批及此前连续历史的日志，无需等待全部磁盘索引导出。
+成功返回全部条数，错误返回 0；I/O 或同步错误的结果可能不确定，恢复只接纳整个批次。
+整批编码的记录头和正文最多 64MiB。`NoSync=true` 是跳过同步协议的实验模式，不能与同步写入组合。
 
 引擎通过 `WriteBufferSize`、`FlushQueueDepth`、`ReadCacheSize` 配置资源，默认分别为
 64MiB、2、64MiB。写缓冲预算推导单组件容量 K（32 的倍数），读缓存预算由所有

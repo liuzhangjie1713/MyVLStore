@@ -21,10 +21,11 @@ import (
 )
 
 var (
-	ErrClosed      = errors.New("engine is closed")
-	ErrReadOnly    = errors.New("engine is read-only")
-	ErrLocked      = errors.New("database already has a writer")
-	ErrUncommitted = errors.New("database contains files or log data beyond its checkpoint")
+	ErrClosed         = errors.New("engine is closed")
+	ErrReadOnly       = errors.New("engine is read-only")
+	ErrLocked         = errors.New("database already has a writer")
+	ErrUncommitted    = errors.New("database contains files or log data beyond its checkpoint")
+	ErrLegacyReadOnly = errors.New("legacy databases support read-only opens; rebuild to enable atomic writes")
 )
 
 type published struct {
@@ -57,7 +58,10 @@ type Engine struct {
 	index                           index.Index
 	verifier                        index.Verifier
 	appendErr                       error
+	dirtyLogs                       map[*disktable.ValueFile]bool
+	directoryDirty                  bool
 	engineHashes                    atomic.Uint64
+	batchFragments                  atomic.Uint64
 	lastKey                         model.Key
 	haveKey, closed                 bool
 	jobs                            chan flushJob
@@ -72,8 +76,8 @@ type Engine struct {
 	closeErr                        error
 }
 
-// Open creates or reopens a database according to Config. Writable reopen
-// requires a complete checkpoint, as published by Checkpoint or a successful Close.
+// Open creates or reopens a database. A writer restores its saved checkpoint,
+// then recovers complete log batches and removes the incomplete suffix.
 func Open(cfg Config) (_ *Engine, err error) {
 	layout, err := bmbtree.MemoryLayoutForSize(cfg.WriteBufferSize)
 	if err != nil {
@@ -94,7 +98,7 @@ func Open(cfg Config) (_ *Engine, err error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{cfg: cfg, layout: layout, done: make(chan struct{}), flush: disktable.FlushBMB}
+	e := &Engine{cfg: cfg, layout: layout, done: make(chan struct{}), flush: disktable.FlushBMB, dirtyLogs: make(map[*disktable.ValueFile]bool)}
 	opened := false
 	defer func() {
 		if !opened {
@@ -102,7 +106,7 @@ func Open(cfg Config) (_ *Engine, err error) {
 		}
 	}()
 	if cfg.CreateIfMissing && !cfg.ReadOnly {
-		if err := os.MkdirAll(cfg.Directory, 0700); err != nil {
+		if err := createDirectory(cfg.Directory, !cfg.Flush.NoSync); err != nil {
 			return nil, err
 		}
 	}
@@ -119,6 +123,11 @@ func Open(cfg Config) (_ *Engine, err error) {
 		}
 		if err := e.restore(manifest); err != nil {
 			return nil, err
+		}
+		if !cfg.ReadOnly {
+			if err := e.recoverTail(manifest); err != nil {
+				return nil, err
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -159,7 +168,7 @@ func Open(cfg Config) (_ *Engine, err error) {
 
 func (e *Engine) prepare(id, start uint64) (*bmbtree.Tree, *componentHandle, *disktable.ValueFile, error) {
 	path := filepath.Join(e.cfg.Directory, fmt.Sprintf("%06d.vlog", id))
-	values, err := disktable.CreateValueFile(path)
+	values, err := disktable.CreateBatchValueFile(path)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -172,6 +181,8 @@ func (e *Engine) prepare(id, start uint64) (*bmbtree.Tree, *componentHandle, *di
 	}
 	c := &componentHandle{id: id, start: start}
 	c.current.Store(&published{view: tree.Snapshot()})
+	e.dirtyLogs[values] = true
+	e.directoryDirty = true
 	return tree, c, values, nil
 }
 func (e *Engine) publish() {
@@ -248,6 +259,7 @@ func (e *Engine) Close() error {
 		e.activeComponent = nil
 		e.activeValues = nil
 		e.files = nil
+		clear(e.dirtyLogs)
 		e.disks = nil
 		e.current.Store(nil)
 		e.frozen = nil
@@ -281,6 +293,7 @@ type Stats struct {
 	Index                                                           index.Stats // implementation-independent commitment counters
 	QueuedJobs, DiskComponents, FrozenMemoryComponents              int
 	Flushes                                                         uint64
+	BatchFragments                                                  uint64 // physical fragments written by this process
 	MMRLeafHashes, MMRParentHashes, MMRRootHashes, EngineRootHashes uint64
 	FlushTime, QueueWait                                            time.Duration
 }
@@ -291,7 +304,8 @@ func (e *Engine) Stats() Stats {
 		ReadCacheUsed:   uint64(e.cfg.Flush.ReadOptions.Cache.Bytes()),
 		FlushQueueDepth: e.cfg.FlushQueueDepth, ComponentMemory: e.layout,
 		QueuedJobs: len(e.jobs), Flushes: e.flushes.Load(),
-		FlushTime: time.Duration(e.flushNanos.Load()), QueueWait: time.Duration(e.queueNanos.Load()),
+		BatchFragments: e.batchFragments.Load(),
+		FlushTime:      time.Duration(e.flushNanos.Load()), QueueWait: time.Duration(e.queueNanos.Load()),
 	}
 	if view := e.Snapshot(); view != nil {
 		stats := view.index.Stats()

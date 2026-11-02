@@ -424,7 +424,7 @@ func TestDatasetFrozenBodiesRemainLazilyAuthenticated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteAt([]byte{255}, 8+20); err != nil {
+	if _, err := f.WriteAt([]byte{255}, disktable.ValueFileHeaderBytes+disktable.FragmentHeaderBytes+model.RecordHeaderBytes); err != nil {
 		t.Fatal(err)
 	}
 	f.Close()

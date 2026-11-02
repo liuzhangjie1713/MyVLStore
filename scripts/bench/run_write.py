@@ -109,6 +109,7 @@ def flatten(run_id, seed, repeat, config, result, check):
     return {
         "run_id": run_id, "seed": seed, "repeat": repeat, **config,
         "groups": ",".join(config["groups"]), "status": "verified",
+        "sync_writes": result["configuration"].get("sync_writes", False),
         "records_per_second": result["records_per_second"],
         "create_records_per_second": result["create_records_per_second"],
         "logical_mib_per_second": result["logical_mib_per_second"],
@@ -162,6 +163,7 @@ def summarize(rows):
     for ident, samples in sorted(grouped.items()):
         profile, n, b, v = ident
         entry = dict(profile=profile, records=n, batch=b, value_size=v,
+                     sync_writes=samples[0].get("sync_writes", False),
                      groups=samples[0]["groups"], runs=len(samples), k=samples[0]["k"],
                      p99_reliable=all(s["p99_reliable"] for s in samples))
         for metric in metrics:
@@ -181,6 +183,7 @@ def main():
     parser.add_argument("--database-root", type=Path, required=True)
     parser.add_argument("--mode", choices=("pilot", "full"), default="full")
     parser.add_argument("--cpus", default="8,10,12,14")
+    parser.add_argument("--sync-writes", action="store_true", help="wait for durable logs on each atomic batch")
     args = parser.parse_args()
     binary = args.binary.resolve()
     output, dbroot = args.output.resolve(), args.database_root.resolve()
@@ -200,6 +203,7 @@ def main():
     prefix = ["taskset", "-c", args.cpus, str(binary)]
     manifest = {
         "schema": 1, "status": "running", "mode": args.mode,
+        "sync_writes": args.sync_writes,
         "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "code_commit": command(["git", "rev-parse", "HEAD"]),
         "git_status": command(["git", "status", "--short"]),
@@ -261,6 +265,8 @@ def main():
                     "-batch", str(config["batch"]), "-value-size", str(config["value_size"]),
                     "-seed", str(seed),
                 ]
+                if args.sync_writes:
+                    command_args.append("-sync-writes")
                 save(run_dir / "command.json", command_args)
                 process(command_args, run_dir / "build.log", env)
                 result = json.loads((run_dir / "write.json").read_text())

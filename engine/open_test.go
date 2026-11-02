@@ -161,7 +161,7 @@ func TestReopenConfigurationCompatibility(t *testing.T) {
 	}
 }
 
-func TestWritableOpenRejectsUncommittedFilesWithoutChangingThem(t *testing.T) {
+func TestWritableOpenRemovesTornSuffixAndTemporaryFiles(t *testing.T) {
 	for _, name := range []string{"000001.vlog", "000001.idx", "000002.vlog", "000002.idx.tmp-test", datasetManifestName + ".tmp-test"} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testConfig(t)
@@ -177,6 +177,7 @@ func TestWritableOpenRejectsUncommittedFilesWithoutChangingThem(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := filepath.Join(cfg.Directory, name)
+			original, _ := os.ReadFile(path)
 			f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 			if err != nil {
 				t.Fatal(err)
@@ -186,19 +187,23 @@ func TestWritableOpenRejectsUncommittedFilesWithoutChangingThem(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.Close()
-			before, err := os.ReadFile(path)
+			recovered, err := Open(cfg)
 			if err != nil {
+				t.Fatal("recovery failed", err)
+			}
+			if recovered.State() != saved {
+				t.Fatal("adopted unfinished records")
+			}
+			if err := recovered.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if e, err := Open(cfg); !errors.Is(err, ErrUncommitted) {
-				if e != nil {
-					e.Close()
-				}
-				t.Fatal("accepted unfinished data", err)
-			}
 			after, err := os.ReadFile(path)
-			if err != nil || !bytes.Equal(before, after) {
-				t.Fatal("failed open changed the data", err)
+			if name == "000001.vlog" {
+				if err != nil || !bytes.Equal(original, after) {
+					t.Fatal("did not truncate the torn suffix", err)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("kept uncommitted derived files", err)
 			}
 			reader, err := Open(readOnlyConfig(cfg, &saved.Root))
 			if err != nil {

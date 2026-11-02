@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"VLStore/disktable"
 )
 
 func TestInputIsIndependentOfBatching(t *testing.T) {
@@ -64,11 +66,12 @@ func TestBuildReopenAndFullOracle(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b [1]byte
-	if _, err := f.ReadAt(b[:], 8+20); err != nil {
+	const bodyOffset = disktable.ValueFileHeaderBytes + disktable.FragmentHeaderBytes + 20
+	if _, err := f.ReadAt(b[:], bodyOffset); err != nil {
 		t.Fatal(err)
 	}
 	b[0] ^= 1
-	if _, err := f.WriteAt(b[:], 8+20); err != nil {
+	if _, err := f.WriteAt(b[:], bodyOffset); err != nil {
 		t.Fatal(err)
 	}
 	f.Close()
@@ -90,5 +93,25 @@ func TestExistingArtifactsArePreserved(t *testing.T) {
 	got, err := os.ReadFile(output)
 	if err != nil || !bytes.Equal(got, sentinel) {
 		t.Fatal("changed existing result", err)
+	}
+}
+
+func TestBuildWithDurableBatches(t *testing.T) {
+	dir := t.TempDir()
+	o := options{Directory: filepath.Join(dir, "database"), Output: filepath.Join(dir, "write.json"),
+		Profile: "controlled", Records: 1000, Batch: 100, ValueSize: 0, Seed: 17, SyncWrites: true}
+	result, err := build(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Configuration.SyncWrites || result.Configuration.NoSync || result.AfterStats.BatchFragments != 10 {
+		t.Fatal("incorrect durability metadata", result.Configuration, result.AfterStats.BatchFragments)
+	}
+	if err := writeJSON(o.Output, result); err != nil {
+		t.Fatal(err)
+	}
+	check, err := verify(o.Output)
+	if err != nil || check.VerifiedRecords != 1000 {
+		t.Fatal(check, err)
 	}
 }

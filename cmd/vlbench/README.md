@@ -12,8 +12,12 @@ Linux 单机实验，调用真实 engine，不改变存储引擎或默认同步�
     artifacts/bin/vlbench build -dir /tmp/vlstore-example-db -output /tmp/vlstore-example-write.json -records 100000 -batch 100 -value-size 128 -seed 17 -profile controlled
     artifacts/bin/vlbench verify -input /tmp/vlstore-example-write.json -output /tmp/vlstore-example-verify.json
 
-路径必须是新的，输出文件必须放在数据库目录外。数据库默认同步并显式 Checkpoint；
-记录 Topen/Tbuild/Tcreate/Tcheckpoint/Tclose，批次响应不表示逐批耐久确认。
+路径必须是新的，输出文件必须放在数据库目录外。Flush 和最终 Checkpoint 默认同步；
+批次默认异步，传入 `-sync-writes` 后在每批成功返回前同步日志，批次响应包括同步耗时。
+记录 Topen/Tbuild/Tcreate/Tcheckpoint/Tclose，Tbuild 包含最后 Checkpoint。
+结果 configuration.sync_writes 显式记录确认语义；同步、异步结果使用不同输出目录。
+新库使用原子批次日志 VLSVLG02，每个组件内批次分片另占 64B；此前 VLSVLG01 结果是旧协议基线，
+不能直接当作新协议或逐批耐久写入性能。旧数据集仍支持只读查询验证。
 输入采用可复现的计数器生成器，key(i)=2*(i+1)，Value仅取决于seed和i，与批次无关。
 输入流生成在连续 Tbuild 内，原始延迟采集开销保留在实测中。
 u64le文件按批次顺序保存纳秒响应，写文件和统计分位数在计时外。

@@ -28,6 +28,7 @@ type configuration struct {
 	NoSync           bool   `json:"no_sync"`
 	ValueHashWorkers int    `json:"value_hash_workers"`
 	GOMAXPROCS       int    `json:"gomaxprocs"`
+	SyncWrites       bool   `json:"sync_writes"`
 }
 
 type timings struct {
@@ -124,7 +125,7 @@ func build(o options) (out buildResult, err error) {
 		return out, err
 	}
 	out.Configuration = configuration{cfg.WriteBufferSize, cfg.ReadCacheSize, cfg.FlushQueueDepth,
-		"top", cfg.Flush.NoSync, cfg.ValueHashWorkers, runtime.GOMAXPROCS(0)}
+		"top", cfg.Flush.NoSync, cfg.ValueHashWorkers, runtime.GOMAXPROCS(0), o.SyncWrites}
 	if cfg.Flush.ReadOptions.InternalCache == disktable.CacheNone {
 		out.Configuration.InternalCache = "none"
 	}
@@ -155,7 +156,7 @@ func build(o options) (out buildResult, err error) {
 		batch := rows[:int(n)]
 		fillBatch(batch, first, o.Seed)
 		started := time.Now()
-		written, appendErr := e.AppendBatch(batch)
+		written, appendErr := e.AppendBatchWithOptions(batch, engine.WriteOptions{Sync: o.SyncWrites})
 		elapsed := time.Since(started).Nanoseconds()
 		samples = append(samples, elapsed)
 		out.AcceptedRecords += uint64(written)
@@ -195,7 +196,7 @@ func build(o options) (out buildResult, err error) {
 		return out, err
 	}
 	frozen := out.State.FrozenCount()
-	expectedValues := o.Records*uint64(20+o.ValueSize) + 8*(frozen+1)
+	expectedValues := o.Records*uint64(20+o.ValueSize) + 8*(frozen+1) + disktable.FragmentHeaderBytes*out.AfterStats.BatchFragments
 	expectedIndex := frozen * (out.AfterStats.ComponentMemory.ArenaSize + bmbtree.PageBytes)
 	if out.Storage.VlogBytes != expectedValues || out.Storage.IndexBytes != expectedIndex {
 		return out, fmt.Errorf("file layout mismatch: vlog %d/%d idx %d/%d",

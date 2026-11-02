@@ -14,7 +14,7 @@ func (o options) validate() error {
 	if o.Records == 0 || o.Records > (^uint64(0))/2 || o.Batch < 1 || o.ValueSize < 0 || uint64(o.ValueSize) > uint64(^uint32(0)) {
 		return errors.New("invalid record count, batch, or value size")
 	}
-	if uint64(o.Batch) > (64<<20)/uint64(max(1, o.ValueSize)) || o.Records > (^uint64(0))/uint64(20+o.ValueSize) {
+	if uint64(o.Batch) > (64<<20)/uint64(20+o.ValueSize) || o.Records > (^uint64(0))/uint64(20+o.ValueSize) {
 		return errors.New("input batch exceeds 64MiB or logical length overflows")
 	}
 	return nil

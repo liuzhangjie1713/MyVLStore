@@ -9,7 +9,7 @@ import (
 const ReadChunkBytes = 1 << 20
 
 // ReadBatch merges adjacent complete records into reads of at most 1 MiB.
-// Record headers are included, so even empty values preserve adjacency.
+// V2 also merges across a frame header so batching does not fragment range I/O.
 func (s *ValueFile) ReadBatch(refs []model.RecordRef) ([]model.Record, error) {
 	for _, ref := range refs {
 		if !s.validRef(ref) {
@@ -24,10 +24,14 @@ func (s *ValueFile) ReadBatch(refs []model.RecordRef) ([]model.Record, error) {
 		if ref.Size <= ReadChunkBytes {
 			for j < len(refs) {
 				next := refs[j]
-				if next.Offset != end || next.Size > ReadChunkBytes-(end-ref.Offset) {
+				gap := uint64(0)
+				if s.framed {
+					gap = FragmentHeaderBytes
+				}
+				if next.Offset < end || next.Offset-end > gap || next.Offset-ref.Offset > ReadChunkBytes || next.Size > ReadChunkBytes-(next.Offset-ref.Offset) {
 					break
 				}
-				end += next.Size
+				end = next.Offset + next.Size
 				j++
 			}
 		}
@@ -39,15 +43,14 @@ func (s *ValueFile) ReadBatch(refs []model.RecordRef) ([]model.Record, error) {
 			}
 			start = stop
 		}
-		pos := 0
 		for k := i; k < j; k++ {
+			pos := int(refs[k].Offset - ref.Offset)
 			size := int(refs[k].Size)
 			row, err := model.ParseRecord(data[pos : pos+size : pos+size])
 			if err != nil {
 				return nil, err
 			}
 			out[k] = row
-			pos += size
 		}
 		i = j
 	}

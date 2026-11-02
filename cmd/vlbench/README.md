@@ -116,3 +116,25 @@ CPU另行回放：最多1000次且约不超过100万条或64MiB结果记录，�
 范围矩阵默认3次重复（种子17/29/43），95% t区间df=2；也可显式设置--repeats 5。
 按用户要求调整重复次数时，用--resume --repeats 3继续未完成矩阵；保留校准Q、原始数据和前后源码/manifest。
 恢复要求测量二进制和所有Go源码不变；只允许调度脚本修订，不会丢弃已完成的重复。
+
+## 存储占用
+
+E6使用Python整理历史写入结果，不调用当前Go引擎。选择B=100的四个N、五个正文大小及默认配置，
+去重后9个配置；按用户要求默认选择种子17/29/43，每配置3份独立建库数据集。
+先校验原始写入产物的封存摘要，再只读核对SSD目录与原清单的文件名、长度和分配块字节。
+输出目录必须是新的，数据库文件保持只读。
+
+    python3 scripts/bench/run_storage.py --write-results artifacts/write-ssd-20261102 --output artifacts/storage-ssd-20261102 --repeats 3
+    python3 scripts/bench/audit_storage.py artifacts/storage-ssd-20261102 --check-live
+    python3 scripts/plot/storage_results.py artifacts/storage-ssd-20261102 --report doc/存储占用实验结果-20261102.md
+
+收集源码自动保存为collection-source.tar.gz，审计按该快照验证来源，不要求当前引擎仍是建库时版本。
+audit省略--check-live可仅核对归档；启用时还逐文件核对当前SSD目录。
+图表依赖matplotlib、numpy，输出PDF/SVG/PNG、原始CSV、汇总CSV和报告。
+所有run保存原始整数，均值与95% t区间按独立建库数据集计算，默认df=2。
+
+LogicalBytes=N*(16+V)，空间放大=全部持久文件长度/LogicalBytes；
+文件分配块使用st_blocks*512另报。逐项列出vlog、idx（含Footer）、dataset.json和LOCK。
+活跃尾部未持久化idx，必须报告覆盖率、idx/N及idx/frozen_records；无冻结记录时后者为N/A。
+重开时间、写入峰值RSS复用相同种子的历史指标，不是本次目录统计耗时。
+构建期间临时文件峰值没有采样，报告N/A。旧03013ca文件格式结果与后续格式分别报告。

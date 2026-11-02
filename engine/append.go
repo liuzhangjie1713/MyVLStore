@@ -23,6 +23,8 @@ type WriteOptions struct {
 // Success returns len(rows); failure returns zero, never an accepted prefix.
 // After an I/O error the outcome may be unknown: recovery can retain the whole
 // batch, but never part of it. Stop using the writer after such an error.
+// Inputs must remain unchanged until the call returns. Afterwards callers may
+// immediately reuse every record and body buffer; no hash work retains them.
 func (e *Engine) AppendBatch(rows []model.Record) (written int, err error) {
 	return e.AppendBatchWithOptions(rows, WriteOptions{})
 }
@@ -93,12 +95,7 @@ func (e *Engine) AppendBatchWithOptions(rows []model.Record, opts WriteOptions) 
 			}
 		}
 		mutated = true
-		refs, appendErr := e.activeValues.AppendFragment(start, uint64(len(rows)), uint64(written), rows[written:end])
-		if appendErr == nil {
-			e.batchFragments.Add(1)
-			e.dirtyLogs[e.activeValues] = true
-			appendErr = e.active.RestoreBatch(rows[written:end], refs)
-		}
+		appendErr := e.appendFragment(start, uint64(len(rows)), uint64(written), rows[written:end])
 		if appendErr != nil {
 			if nextValues != nil {
 				delete(e.dirtyLogs, nextValues)

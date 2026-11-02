@@ -23,6 +23,25 @@ Linux 单机实验，调用真实 engine，不改变存储引擎或默认同步�
 u64le文件按批次顺序保存纳秒响应，写文件和统计分位数在计时外。
 RSS由内核在Checkpoint后取得，包括运行时及延迟数组；Go堆字段是边界采样，不是堆峰值。
 
+## 写入流水线与消融
+
+默认仍为SHA-256。`-value-hash-workers`默认4；`-write-optimizations`默认
+`parallel,overlap,reuse,auth`，分别控制记录间并行、哈希/日志重叠、正文借用与临时缓冲复用、slot和完整叶页认证优化。
+传入`none`关闭全部；也可省略某项，例如`parallel,reuse,auth`关闭重叠。
+配置会保存到write.json，verify按保存的参数重开。旧结果缺少新字段时仍按保存的可信状态校验。
+
+运行分阶段配对消融，输出与数据库目录必须全新：
+
+    python3 scripts/bench/run_write_ablation.py --binary artifacts/bin/vlbench --before parallel,overlap,reuse --after parallel,overlap,reuse,auth --output artifacts/write-ablation-auth --database-root /tmp/vlstore-write-ablation-auth
+    python3 scripts/bench/audit_write_ablation.py artifacts/write-ablation-auth
+
+默认10个配置：N=1万/10万/100万、正文32B/128B/1KiB/4KiB/64KiB和批次1/100/1000的规模、正文、批次切片；不是完整笛卡尔积。
+每配置两种策略、5个固定种子，共100次独立进程建库；顺序随机化，每库均在独立进程逐条核对正文与证明。
+数据库只在核验成功后清理，保留write/verify JSON、命令、日志、全部延迟样本、源码快照、二进制摘要与配对统计。
+吞吐包含最终Checkpoint，默认不逐批Sync；`--sync-writes`另测逐批耐久，结果标记实际语义。
+收益区间按5个配对吞吐比计算95% t区间；核验耗时不进入写入吞吐。
+已完成的分阶段结果见[写入流水线优化与消融实验](../../doc/写入流水线优化与消融实验-20261103.md)。
+
 完整写入矩阵：四个规模、四个批次、五个正文大小和一个默认配置参考点。
 相同配置去重后12个点，种子17/29/43/71/101，各5个进程，共60次。
 运行器检查数据目录底层非旋转设备、容量、固定CPU、源码指纹、每次文件布局及完整重开验证。

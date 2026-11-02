@@ -30,6 +30,16 @@ type BatchFragment struct {
 }
 
 func (s *ValueFile) AppendFragment(start, count, first uint64, rows []model.Record) ([]model.RecordRef, error) {
+	return s.appendFragment(start, count, first, rows, nil)
+}
+
+// AppendFragmentWithScratch borrows one writer-owned scratch object. The
+// returned refs remain valid until its next use; no reader retains the buffers.
+func (s *ValueFile) AppendFragmentWithScratch(start, count, first uint64, rows []model.Record, scratch *FragmentScratch) ([]model.RecordRef, error) {
+	return s.appendFragment(start, count, first, rows, scratch)
+}
+
+func (s *ValueFile) appendFragment(start, count, first uint64, rows []model.Record, scratch *FragmentScratch) ([]model.RecordRef, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.framed || s.appendErr != nil {
@@ -38,16 +48,26 @@ func (s *ValueFile) AppendFragment(start, count, first uint64, rows []model.Reco
 	if len(rows) == 0 || first >= count || uint64(len(rows)) > count-first || count > MaxBatchBytes/model.RecordHeaderBytes || start > ^uint64(0)-count {
 		return nil, model.ErrRecord
 	}
+	var headers []byte
+	if scratch != nil {
+		if cap(scratch.headers) < len(rows)*model.RecordHeaderBytes {
+			scratch.headers = make([]byte, len(rows)*model.RecordHeaderBytes)
+		}
+		headers = scratch.headers[:len(rows)*model.RecordHeaderBytes]
+	}
 	var size uint64
 	crc := crc32.New(castagnoli)
 	var recordHeader [model.RecordHeaderBytes]byte
-	for _, row := range rows {
+	for i, row := range rows {
 		if uint64(len(row.Value)) > MaxBatchBytes || size+model.RecordHeaderBytes+uint64(len(row.Value)) > MaxBatchBytes {
 			return nil, model.ErrRecord
 		}
 		size += model.RecordHeaderBytes + uint64(len(row.Value))
 		model.EncodeRecordHeader(recordHeader[:], row)
 		crc.Write(recordHeader[:])
+		if headers != nil {
+			copy(headers[i*model.RecordHeaderBytes:], recordHeader[:])
+		}
 		crc.Write(row.Value)
 	}
 	if s.offset > uint64(1<<63-1)-FragmentHeaderBytes-size {
@@ -60,8 +80,22 @@ func (s *ValueFile) AppendFragment(start, count, first uint64, rows []model.Reco
 	}
 	binary.BigEndian.PutUint32(header[48:52], crc.Sum32())
 	binary.BigEndian.PutUint32(header[4:8], crc32.Checksum(header[8:], castagnoli))
-	refs := make([]model.RecordRef, len(rows))
-	buf := make([]byte, 0, min(ReadChunkBytes, int(size)+FragmentHeaderBytes))
+	var refs []model.RecordRef
+	var buf []byte
+	capacity := min(ReadChunkBytes, int(size)+FragmentHeaderBytes)
+	if scratch == nil {
+		refs = make([]model.RecordRef, len(rows))
+		buf = make([]byte, 0, capacity)
+	} else {
+		if cap(scratch.refs) < len(rows) {
+			scratch.refs = make([]model.RecordRef, len(rows))
+		}
+		refs = scratch.refs[:len(rows)]
+		if cap(scratch.buf) < capacity {
+			scratch.buf = make([]byte, 0, capacity)
+		}
+		buf = scratch.buf[:0]
+	}
 	end := s.offset
 	flush := func() error {
 		n, err := s.file.WriteAt(buf, int64(end))
@@ -96,8 +130,13 @@ func (s *ValueFile) AppendFragment(start, count, first uint64, rows []model.Reco
 	}
 	offset := s.offset + FragmentHeaderBytes
 	for i, row := range rows {
-		model.EncodeRecordHeader(recordHeader[:], row)
-		if err := write(recordHeader[:]); err != nil {
+		headerBytes := recordHeader[:]
+		if headers != nil {
+			headerBytes = headers[i*model.RecordHeaderBytes : (i+1)*model.RecordHeaderBytes]
+		} else {
+			model.EncodeRecordHeader(headerBytes, row)
+		}
+		if err := write(headerBytes); err != nil {
 			return rollback(err)
 		}
 		if err := write(row.Value); err != nil {

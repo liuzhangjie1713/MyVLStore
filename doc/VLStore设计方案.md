@@ -19,7 +19,7 @@ VLStore 是面向严格有序可信日志的 Go 存储引擎研究原型，主�
 生产存储组件为 BMB+Tree，默认组件索引为普通 MMR。
 
 当前不提供随机更新、删除、独立 WAL、自动重试和去重、
-跨客户端分叉检测、mmap 或显式内存池。完整性能结论需要独立实验。
+跨客户端分叉检测、mmap 或冻结Arena的显式回收池。完整性能结论需要独立实验。
 
 ## 2. 模块和依赖
 
@@ -51,6 +51,8 @@ MMR 的默认选择集中在 engine/index.go，操作流程只使用 index 接�
 | `WriteBufferSize` | 64MiB | 单个内存组件的 Arena、发布预留和组件元数据 |
 | `FlushQueueDepth` | 2 | 等待后台 Flush 的任务数，不含正在执行的一个任务 |
 | `ReadCacheSize` | 64MiB | 全引擎共享的固定内部页与 LRU 页数据；0 关闭缓存 |
+| `ValueHashWorkers` | 4 | 正文/slot任务和完整叶页阶段的最大并行度；实际值还受工作量和GOMAXPROCS约束 |
+| `WriteOptimizations` | `AllWriteOptimizations` | 写入执行策略；0关闭四项优化，支持按位消融，不进入认证State |
 
 大小均以字节配置。`engine.DefaultConfig` 提供默认值；算法与正文哈希线程分别由
 `Config.Algorithm` 和 `Config.ValueHashWorkers` 设置。单组件测试和微基准仍可在
@@ -125,6 +127,18 @@ K=32^H 时全部层满，其他合法容量允许最后内部页不满，冻结�
 未跨满叶边界时 Main 不变；每批最多复制一个旧 Buffer 和每层一个旧右脊柱页。
 封存 Arena 槽仅写入一次；旧视图优先读取自己的右脊柱，由 GC 保留历史页。
 值哈希线程数不影响根。
+
+引擎写入使用四项可独立关闭的执行优化：
+
+- `ParallelRecordHash`：按正文总字节量划分连续记录区间。小于64KiB的工作串行，每工作线程至少约32KiB；准备slot时每条再计64B等效工作量。
+- `OverlapLogWrite`：正文总量至少64KiB时，让正文/slot摘要与CRC、编码、日志写入并发，消费摘要前汇合。日志头仍先包含完整CRC，不改变恢复协议。
+- `ReuseWriteScratch`：调用期间借用不可变正文，直接消费预计算Entry，避免RestoreBatch的额外正文复制。编码、refs、记录头及Entry由单写者跨组件复用；记录头只编码一次。
+- `ParallelAuthentication`：在正文任务中预计算slot摘要；批内完整新叶页直接构建到未发布Arena槽位，至少8个完整页时并行。旧部分Buffer继续复制，上层内部页继续按层合并脏路径。
+
+正文任务和叶页任务分阶段执行，不在每层创建相乘的并行度。所有任务在成功、I/O失败或返回前均结束；日志、索引和必要同步全部成功后才发布整批。
+公共MemTable追加继续复制输入；引擎专用PreparedBatch只在同步调用内借用，页面不保留正文或scratch引用，旧快照不可变。
+可长期保留的编码缓冲、refs、记录头、Entry、slot数组各不超过1MiB，超限批次在结束后释放缓存；Close释放全部scratch。
+这些临时内存不属于单组件WriteBufferSize预算。四项策略不改变SHA-256默认值、文件字节编码或认证State；实验见[流水线消融报告](写入流水线优化与消融实验-20261103.md)。
 
 ### 4.2 元数据承诺与局部证明
 

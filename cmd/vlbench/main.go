@@ -11,14 +11,16 @@ import (
 )
 
 type options struct {
-	Directory  string
-	Output     string
-	Profile    string
-	Records    uint64
-	Batch      int
-	ValueSize  int
-	Seed       uint64
-	SyncWrites bool
+	Directory          string
+	Output             string
+	Profile            string
+	Records            uint64
+	Batch              int
+	ValueSize          int
+	Seed               uint64
+	HashWorkers        int
+	WriteOptimizations string
+	SyncWrites         bool
 }
 
 func main() {
@@ -47,6 +49,8 @@ func run(args []string) error {
 		fs.IntVar(&o.Batch, "batch", 100, "records per AppendBatch")
 		fs.IntVar(&o.ValueSize, "value-size", 128, "value bytes")
 		fs.Uint64Var(&o.Seed, "seed", 17, "deterministic input seed")
+		fs.IntVar(&o.HashWorkers, "value-hash-workers", 4, "maximum body hash workers")
+		fs.StringVar(&o.WriteOptimizations, "write-optimizations", "parallel,overlap,reuse,auth", "comma-separated parallel,overlap,reuse,auth; none disables all")
 		fs.BoolVar(&o.SyncWrites, "sync-writes", false, "wait for durable logs before each atomic batch returns")
 	case "verify":
 		fs.StringVar(&input, "input", "", "trusted build result from another process")
@@ -73,6 +77,9 @@ func run(args []string) error {
 	}
 	if fs.NArg() != 0 || o.Output == "" || *procs < 1 {
 		return errors.New("output and positive gomaxprocs are required; unexpected positional arguments")
+	}
+	if (args[0] == "build" || args[0] == "generate") && o.HashWorkers < 1 {
+		return errors.New("value-hash-workers must be positive")
 	}
 	if _, err := os.Lstat(o.Output); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("output must not already exist: %s", o.Output)

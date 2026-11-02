@@ -7,7 +7,28 @@ import (
 	"testing"
 
 	"VLStore/disktable"
+	"VLStore/engine"
 )
+
+func TestWriteOptimizationConfiguration(t *testing.T) {
+	for _, flags := range []string{"none", "parallel", "overlap", "reuse", "auth", "parallel,overlap,reuse,auth"} {
+		cfg, err := engineConfig(options{Profile: "controlled", HashWorkers: 2, WriteOptimizations: flags})
+		if err != nil || cfg.ValueHashWorkers != 2 || cfg.Algorithm != 1 {
+			t.Fatal("invalid effective write configuration", flags, cfg, err)
+		}
+		if flags == "none" && cfg.WriteOptimizations != 0 || flags == "parallel,overlap,reuse,auth" && cfg.WriteOptimizations != engine.AllWriteOptimizations {
+			t.Fatal("incorrect optimization flags", flags, cfg)
+		}
+	}
+	for _, flags := range []string{"unknown", "none,parallel"} {
+		if _, err := engineConfig(options{Profile: "controlled", WriteOptimizations: flags}); err == nil {
+			t.Fatal("accepted invalid optimization flags", flags)
+		}
+	}
+	if err := run([]string{"generate", "-output", filepath.Join(t.TempDir(), "invalid.json"), "-value-hash-workers", "0"}); err == nil {
+		t.Fatal("accepted zero hash workers")
+	}
+}
 
 func TestInputIsIndependentOfBatching(t *testing.T) {
 	want := make([][]byte, 259)

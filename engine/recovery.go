@@ -172,7 +172,11 @@ func (e *Engine) recoverTail(manifest datasetManifest) error {
 }
 
 func (e *Engine) memoryConfig() memtable.Config {
-	return memtable.Config{Algorithm: e.cfg.Algorithm, MaxRecords: e.layout.MaxRecords, ValueHashWorkers: e.cfg.ValueHashWorkers}
+	workers := 1
+	if e.cfg.WriteOptimizations&ParallelRecordHash != 0 {
+		workers = e.cfg.ValueHashWorkers
+	}
+	return memtable.Config{Algorithm: e.cfg.Algorithm, MaxRecords: e.layout.MaxRecords, ValueHashWorkers: workers}
 }
 
 func (e *Engine) restoreTree(values *disktable.ValueFile, id, start, end, count uint64) (*bmbtree.Tree, error) {

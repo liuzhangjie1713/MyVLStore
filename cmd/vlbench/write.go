@@ -21,14 +21,15 @@ import (
 )
 
 type configuration struct {
-	WriteBufferBytes uint64 `json:"write_buffer_bytes"`
-	ReadCacheBytes   uint64 `json:"read_cache_bytes"`
-	QueueDepth       int    `json:"queue_depth"`
-	InternalCache    string `json:"internal_cache"`
-	NoSync           bool   `json:"no_sync"`
-	ValueHashWorkers int    `json:"value_hash_workers"`
-	GOMAXPROCS       int    `json:"gomaxprocs"`
-	SyncWrites       bool   `json:"sync_writes"`
+	WriteBufferBytes   uint64                    `json:"write_buffer_bytes"`
+	ReadCacheBytes     uint64                    `json:"read_cache_bytes"`
+	QueueDepth         int                       `json:"queue_depth"`
+	InternalCache      string                    `json:"internal_cache"`
+	NoSync             bool                      `json:"no_sync"`
+	ValueHashWorkers   int                       `json:"value_hash_workers"`
+	GOMAXPROCS         int                       `json:"gomaxprocs"`
+	WriteOptimizations engine.WriteOptimizations `json:"write_optimizations"`
+	SyncWrites         bool                      `json:"sync_writes"`
 }
 
 type timings struct {
@@ -79,6 +80,30 @@ type buildResult struct {
 func engineConfig(o options) (engine.Config, error) {
 	cfg := engine.DefaultConfig(o.Directory)
 	cfg.CreateIfMissing, cfg.ErrorIfExists = true, true
+	if o.HashWorkers != 0 {
+		cfg.ValueHashWorkers = o.HashWorkers
+	}
+	if o.WriteOptimizations != "" {
+		cfg.WriteOptimizations = 0
+		for _, name := range strings.Split(o.WriteOptimizations, ",") {
+			switch name {
+			case "none":
+				if o.WriteOptimizations != "none" {
+					return cfg, errors.New("none cannot be combined with optimizations")
+				}
+			case "parallel":
+				cfg.WriteOptimizations |= engine.ParallelRecordHash
+			case "overlap":
+				cfg.WriteOptimizations |= engine.OverlapLogWrite
+			case "reuse":
+				cfg.WriteOptimizations |= engine.ReuseWriteScratch
+			case "auth":
+				cfg.WriteOptimizations |= engine.ParallelAuthentication
+			default:
+				return cfg, fmt.Errorf("unknown write optimization %q", name)
+			}
+		}
+	}
 	switch o.Profile {
 	case "controlled":
 		m, err := bmbtree.MemoryLayoutForRecords(32768)
@@ -125,7 +150,7 @@ func build(o options) (out buildResult, err error) {
 		return out, err
 	}
 	out.Configuration = configuration{cfg.WriteBufferSize, cfg.ReadCacheSize, cfg.FlushQueueDepth,
-		"top", cfg.Flush.NoSync, cfg.ValueHashWorkers, runtime.GOMAXPROCS(0), o.SyncWrites}
+		"top", cfg.Flush.NoSync, cfg.ValueHashWorkers, runtime.GOMAXPROCS(0), cfg.WriteOptimizations, o.SyncWrites}
 	if cfg.Flush.ReadOptions.InternalCache == disktable.CacheNone {
 		out.Configuration.InternalCache = "none"
 	}

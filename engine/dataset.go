@@ -13,7 +13,6 @@ import (
 
 	"VLStore/component"
 	"VLStore/disktable"
-	"VLStore/memtable"
 	"VLStore/memtable/bmbtree"
 	"VLStore/model"
 )
@@ -250,7 +249,7 @@ func (e *Engine) restore(manifest datasetManifest) error {
 	if values.Framed() != (manifest.Version == datasetVersion) {
 		return disktable.ErrCorruptLog
 	}
-	memory := memtable.Config{Algorithm: state.Algorithm, MaxRecords: state.MaxCompRecords, ValueHashWorkers: e.cfg.ValueHashWorkers}
+	memory := e.memoryConfig()
 	e.active, err = bmbtree.New(state.ActiveState.ComponentID, state.ActiveState.StartSeq, memory, values)
 	if err != nil {
 		return err

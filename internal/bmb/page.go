@@ -65,6 +65,12 @@ func (h hashing) empty() [6]Digest {
 }
 func newPage(level int, id uint32, h hashing) *Page {
 	p := new(Page)
+	initPage(p, level, id, h)
+	return p
+}
+
+// initPage initializes an unused zeroed arena slot or a newly allocated page.
+func initPage(p *Page, level int, id uint32, h hashing) {
 	p[0] = 1
 	if level > 0 {
 		p[0] = 2
@@ -77,7 +83,6 @@ func newPage(level int, id uint32, h hashing) *Page {
 			p.setHash(j, e[height])
 		}
 	}
-	return p
 }
 func (p *Page) count() int     { return int(binary.BigEndian.Uint16(p[2:4])) }
 func (p *Page) setCount(n int) { binary.BigEndian.PutUint16(p[2:4], uint16(n)) }
@@ -107,12 +112,16 @@ func (p *Page) entry(i int) Entry {
 	}
 }
 func (p *Page) putLeaf(i int, e Entry, h hashing, st *Stats) {
+	p.putLeafHashed(i, e, h.slot(e.Key, e.ValueHash), st)
+}
+
+func (p *Page) putLeafHashed(i int, e Entry, slot Digest, st *Stats) {
 	off := 64 + i*64
 	copy(p[off:off+16], e.Key[:])
 	copy(p[off+16:off+48], e.ValueHash[:])
 	binary.BigEndian.PutUint64(p[off+48:off+56], e.Ref.Offset)
 	binary.BigEndian.PutUint64(p[off+56:off+64], e.Ref.Size)
-	p.setHash(32+i, h.slot(e.Key, e.ValueHash))
+	p.setHash(32+i, slot)
 	st.SlotHashes++
 	p.setCount(i + 1)
 	if i == 0 {

@@ -38,6 +38,7 @@ func TestInvalidResourceConfiguration(t *testing.T) {
 		"read-cache":   func(c *Config) { c.ReadCacheSize = ^uint64(0) },
 		"cache-bypass": func(c *Config) { c.Flush.ReadOptions.Cache = disktable.NewPageCache(1) },
 		"hash-workers": func(c *Config) { c.ValueHashWorkers = 0 },
+		"write-flags":  func(c *Config) { c.WriteOptimizations = 128 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testConfig(t)

@@ -15,6 +15,7 @@ import (
 	"VLStore/component"
 	"VLStore/disktable"
 	"VLStore/index"
+	"VLStore/internal/bmb"
 	"VLStore/memtable"
 	"VLStore/memtable/bmbtree"
 	"VLStore/model"
@@ -58,6 +59,8 @@ type Engine struct {
 	index                           index.Index
 	verifier                        index.Verifier
 	appendErr                       error
+	preparedWrite                   bmb.PreparedBatch
+	fragmentScratch                 disktable.FragmentScratch
 	dirtyLogs                       map[*disktable.ValueFile]bool
 	directoryDirty                  bool
 	engineHashes                    atomic.Uint64
@@ -91,7 +94,7 @@ func Open(cfg Config) (_ *Engine, err error) {
 	if err := memory.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.Directory == "" || cfg.FlushQueueDepth < 1 {
+	if cfg.Directory == "" || cfg.FlushQueueDepth < 1 || cfg.WriteOptimizations & ^AllWriteOptimizations != 0 {
 		return nil, errors.New("invalid engine configuration")
 	}
 	cfg.Flush.ReadOptions, err = budgetReadOptions(cfg.ReadCacheSize, cfg.Flush.ReadOptions)
@@ -172,7 +175,7 @@ func (e *Engine) prepare(id, start uint64) (*bmbtree.Tree, *componentHandle, *di
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	memory := memtable.Config{Algorithm: e.cfg.Algorithm, MaxRecords: e.layout.MaxRecords, ValueHashWorkers: e.cfg.ValueHashWorkers}
+	memory := e.memoryConfig()
 	tree, err := bmbtree.New(id, start, memory, values)
 	if err != nil {
 		values.Close()
@@ -255,6 +258,8 @@ func (e *Engine) Close() error {
 		}
 		e.closeErr = errors.Join(e.closeErr, e.closeFiles())
 		e.mu.Lock()
+		e.preparedWrite = bmb.PreparedBatch{}
+		e.fragmentScratch = disktable.FragmentScratch{}
 		e.active = nil
 		e.activeComponent = nil
 		e.activeValues = nil

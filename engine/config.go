@@ -15,26 +15,39 @@ const (
 	DefaultFlushQueueDepth = 2
 )
 
+// WriteOptimizations changes execution only, never the authenticated format.
+// Zero selects the serial reference path for controlled ablation experiments.
+type WriteOptimizations uint8
+
+const (
+	ParallelRecordHash WriteOptimizations = 1 << iota
+	OverlapLogWrite
+	ReuseWriteScratch
+	ParallelAuthentication
+	AllWriteOptimizations = ParallelRecordHash | OverlapLogWrite | ReuseWriteScratch | ParallelAuthentication
+)
+
 type Config struct {
-	Directory        string
-	CreateIfMissing  bool            // create a new database when no checkpoint exists
-	ErrorIfExists    bool            // reject an existing database
-	ReadOnly         bool            // open the saved checkpoint without a writer or Flush worker
-	ExpectedRoot     *model.Digest   // optional independently retained checkpoint root
-	WriteBufferSize  uint64          // single-component index budget, including layout reserves
-	FlushQueueDepth  int             // waiting jobs; excludes the one running Flush
-	ReadCacheSize    uint64          // shared pinned and LRU page budget; zero disables caching
-	Algorithm        model.Algorithm // zero accepts the saved algorithm, or selects SHA256 for a new database
-	ValueHashWorkers int
-	Flush            disktable.FlushOptions
-	Index            index.Factory // nil selects MMR; also supply its verifier to remote clients
+	Directory          string
+	CreateIfMissing    bool            // create a new database when no checkpoint exists
+	ErrorIfExists      bool            // reject an existing database
+	ReadOnly           bool            // open the saved checkpoint without a writer or Flush worker
+	ExpectedRoot       *model.Digest   // optional independently retained checkpoint root
+	WriteBufferSize    uint64          // single-component index budget, including layout reserves
+	FlushQueueDepth    int             // waiting jobs; excludes the one running Flush
+	ReadCacheSize      uint64          // shared pinned and LRU page budget; zero disables caching
+	Algorithm          model.Algorithm // zero accepts the saved algorithm, or selects SHA256 for a new database
+	ValueHashWorkers   int
+	WriteOptimizations WriteOptimizations
+	Flush              disktable.FlushOptions
+	Index              index.Factory // nil selects MMR; also supply its verifier to remote clients
 }
 
 func DefaultConfig(directory string) Config {
 	return Config{
 		Directory: directory, WriteBufferSize: DefaultWriteBufferSize,
 		FlushQueueDepth: DefaultFlushQueueDepth, ReadCacheSize: DefaultReadCacheSize,
-		Algorithm: model.SHA256, ValueHashWorkers: 1,
+		Algorithm: model.SHA256, ValueHashWorkers: 4, WriteOptimizations: AllWriteOptimizations,
 	}
 }
 

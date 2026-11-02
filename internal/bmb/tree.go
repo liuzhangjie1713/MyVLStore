@@ -98,88 +98,94 @@ func (t *Tree) appendBatch(records []Record, existing []RecordRef, replay bool) 
 			return ErrOrder
 		}
 	}
-	// Own inputs while hashing and writing. No index state is changed before all
-	// values have been accepted by the store.
-	owned := make([]Record, len(records))
-	entries := make([]Entry, len(records))
-	for i, r := range records {
-		owned[i] = Record{Key: r.Key, Value: append([]byte(nil), r.Value...)}
-		entries[i].Key = r.Key
-	}
-	h := hashing{t.cfg.Algorithm}
-	workers := t.cfg.ValueHashWorkers
-	if workers > len(records) {
-		workers = len(records)
-	}
-	if workers == 1 {
-		for i := range entries {
-			entries[i].ValueHash = h.sum(owned[i].Value)
-		}
-	} else {
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func(w int) {
-				defer wg.Done()
-				for i := w; i < len(entries); i += workers {
-					entries[i].ValueHash = h.sum(owned[i].Value)
-				}
-			}(w)
-		}
-		wg.Wait()
-	}
+	prepared := NewPreparedBatch(records, t.cfg.Algorithm)
+	prepared.Hash(t.cfg.ValueHashWorkers)
 	refs := existing
 	if !replay {
 		var err error
-		refs, err = t.values.AppendBatch(owned)
+		refs, err = t.values.AppendBatch(prepared.records)
 		if err != nil {
 			return err
 		}
 	}
+	return t.restorePreparedLocked(old, prepared, refs)
+}
+
+// RestorePrepared consumes engine-computed body hashes after the paired log
+// write has succeeded. It does not retain the prepared batch or its bodies.
+func (t *Tree) RestorePrepared(prepared *PreparedBatch, refs []RecordRef) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	old := t.current.Load()
+	if prepared == nil || !prepared.hashed || prepared.algorithm != t.cfg.Algorithm {
+		return errors.New("invalid prepared batch")
+	}
+	if old.Frozen() {
+		return ErrFrozen
+	}
+	if len(prepared.records) == 0 || uint64(len(prepared.records)) > t.cfg.MaxRecords-old.state.RecordCount {
+		return ErrCapacity
+	}
+	for i, r := range prepared.records {
+		if i > 0 && prepared.records[i-1].Key.Compare(r.Key) >= 0 || i == 0 && old.state.RecordCount > 0 && old.state.MaxKey.Compare(r.Key) >= 0 {
+			return ErrOrder
+		}
+	}
+	return t.restorePreparedLocked(old, prepared, refs)
+}
+
+func (t *Tree) restorePreparedLocked(old *View, prepared *PreparedBatch, refs []RecordRef) error {
+	entries := prepared.entries
 	if len(refs) != len(entries) {
 		return errors.New("ValueStore returned wrong reference count")
 	}
-	for i := range refs {
-		if refs[i].Size != uint64(model.RecordHeaderBytes)+uint64(len(owned[i].Value)) || !refs[i].ValidFor(1<<63-1) {
+	for i, ref := range refs {
+		if ref.Size != uint64(model.RecordHeaderBytes)+uint64(len(prepared.records[i].Value)) || !ref.ValidFor(1<<63-1) {
 			return errors.New("invalid ValueStore reference")
 		}
-		entries[i].Ref = refs[i]
+		entries[i].Ref = ref
 	}
+	h := hashing{t.cfg.Algorithm}
 
 	next := &View{state: old.state, arenas: old.arenas, spine: old.spine, values: t.values, viewID: old.viewID + 1}
 	next.stats.PageBytesReserved = old.stats.PageBytesReserved
-	var buffer *Page
-	if old.buffer != nil {
-		buffer = new(Page)
-		*buffer = *old.buffer
-		next.stats.OldPagesCopied++
+	var q uint64
+	if prepared.authWorkers > 0 {
+		q = next.appendPreparedLeaves(old, prepared, h)
 	} else {
-		buffer = newPage(0, uint32(old.state.RecordCount/Capacity), h)
-	}
-	var dirty uint32
-	q := old.state.RecordCount / Capacity
-	for _, e := range entries {
-		i := buffer.count()
-		buffer.putLeaf(i, e, h, &next.stats)
-		dirty |= uint32(1) << uint(i)
-		if buffer.count() == Capacity {
-			buffer.rehash(dirty, h, &next.stats)
-			// The only copy on promotion is into the final contiguous arena;
-			// the already computed leaf hash is reused without rehashing.
-			next.arenas[0][q] = *buffer
-			q++
-			next.stats.NewLeafPages++
-			buffer = newPage(0, uint32(q), h)
-			dirty = 0
+		var buffer *Page
+		if old.buffer != nil {
+			buffer = new(Page)
+			*buffer = *old.buffer
+			next.stats.OldPagesCopied++
+		} else {
+			buffer = newPage(0, uint32(old.state.RecordCount/Capacity), h)
 		}
-	}
-	next.state.RecordCount += uint64(len(entries))
-	if next.state.RecordCount%Capacity > 0 {
-		buffer.rehash(dirty, h, &next.stats)
-		next.buffer = buffer
-		next.state.BufferRoot = buffer.hash(1)
-	} else {
-		next.state.BufferRoot = h.empty()[5]
+		var dirty uint32
+		q = old.state.RecordCount / Capacity
+		for _, e := range entries {
+			i := buffer.count()
+			buffer.putLeaf(i, e, h, &next.stats)
+			dirty |= uint32(1) << uint(i)
+			if buffer.count() == Capacity {
+				buffer.rehash(dirty, h, &next.stats)
+				// The only copy on promotion is into the final contiguous arena;
+				// the already computed leaf hash is reused without rehashing.
+				next.arenas[0][q] = *buffer
+				q++
+				next.stats.NewLeafPages++
+				buffer = newPage(0, uint32(q), h)
+				dirty = 0
+			}
+		}
+		next.state.RecordCount += uint64(len(entries))
+		if next.state.RecordCount%Capacity > 0 {
+			buffer.rehash(dirty, h, &next.stats)
+			next.buffer = buffer
+			next.state.BufferRoot = buffer.hash(1)
+		} else {
+			next.state.BufferRoot = h.empty()[5]
+		}
 	}
 	oldQ := old.state.RecordCount / Capacity
 	if q != oldQ {

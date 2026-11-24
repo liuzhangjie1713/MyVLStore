@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -364,6 +365,55 @@ func TestRangeCompletenessAndTampering(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestParallelRangeAuthenticatesInteriorAndBoundaryRows(t *testing.T) {
+	old := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(old)
+
+	for _, algorithm := range []bmb.Algorithm{bmb.SHA256, bmb.BLAKE3} {
+		tree := newTree(t, algorithm, 2048, nil)
+		rows := records(1553)
+		appendRows(t, tree, rows)
+		view := tree.AcquireView()
+		state := view.State()
+		// Begin within a main-tree page and end within the tail buffer.
+		lo, hi := rows[7].Key, rows[1545].Key
+		result, proof, err := view.ProveRange(lo, hi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify := func(got []bmb.Record, p bmb.RangeProof) error {
+			return bmb.VerifyRange(state.Root, state, lo, hi, got, p)
+		}
+		if err := verify(result, proof); err != nil {
+			t.Fatal(err)
+		}
+		for _, i := range []int{0, 600, len(result) - 1} {
+			bad := append([]bmb.Record(nil), result...)
+			bad[i].Value = []byte("changed")
+			if verify(bad, proof) == nil {
+				t.Fatalf("accepted modified row %d with algorithm %d", i, algorithm)
+			}
+		}
+		badProof := proof
+		badProof.Hashes = append(append([]bmb.Digest(nil), proof.Hashes...), bmb.Digest{})
+		if verify(result, badProof) == nil {
+			t.Fatal("accepted extra proof material")
+		}
+
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := verify(result, proof); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
 	}
 }
 

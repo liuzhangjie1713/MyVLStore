@@ -1,5 +1,10 @@
 package bmb
 
+import (
+	"runtime"
+	"sync"
+)
+
 type rangeVerifier struct {
 	h          hashing
 	empty      [6]Digest
@@ -8,9 +13,90 @@ type rangeVerifier struct {
 	keyPos     int
 	start, end uint64
 	headers    []RecordHeader
+	firstLeaf  uint64
+	leafRoots  []Digest
+}
+
+// fullLeafRoot folds all 32 occupied slots in the same order as the proof tree.
+func fullLeafRoot(h hashing, slots *[Capacity]Digest) Digest {
+	for width := Capacity; width > 1; width /= 2 {
+		for i := 0; i < width/2; i++ {
+			slots[i] = h.pair(slots[2*i], slots[2*i+1])
+		}
+	}
+	return slots[0]
+}
+
+const minParallelRangeRows = 1024
+
+// Limit extra goroutines across concurrent verifications. If the budget is in
+// use, the caller continues with fewer workers or verifies serially.
+var rangeWorkerSlots = make(chan struct{}, 3)
+
+func takeRangeWorkers(rows int) int {
+	if rows < minParallelRangeRows {
+		return 0
+	}
+	for n, limit := 0, min(cap(rangeWorkerSlots), runtime.GOMAXPROCS(0)-1); ; n++ {
+		if n == limit {
+			return n
+		}
+		select {
+		case rangeWorkerSlots <- struct{}{}:
+		default:
+			return n
+		}
+	}
+}
+
+func (r *rangeVerifier) prepareLeafRoots(rows []Record, first uint64, workers int) {
+	head := (Capacity - int(first%Capacity)) % Capacity
+	leaves := (len(rows) - head) / Capacity
+	tail := head + leaves*Capacity
+	headers := r.headers[first-r.start:]
+	r.firstLeaf = (first + uint64(head)) / Capacity
+	r.leafRoots = make([]Digest, leaves)
+
+	// Partial pages still need the proof traversal and boundary witnesses.
+	for i := 0; i < head; i++ {
+		headers[i].ValueHash = r.h.sum(rows[i].Value)
+	}
+	for i := tail; i < len(rows); i++ {
+		headers[i].ValueHash = r.h.sum(rows[i].Value)
+	}
+
+	// Capture only the hashing configuration and output slice. The verifier's
+	// proof cursor stays on the caller's stack, including for serial queries.
+	h, roots := r.h, r.leafRoots
+	compute := func(from, to int) {
+		var slots [Capacity]Digest
+		for leaf := from; leaf < to; leaf++ {
+			base := head + leaf*Capacity
+			for i, row := range rows[base : base+Capacity] {
+				slots[i] = h.slot(row.Key, h.sum(row.Value))
+			}
+			roots[leaf] = fullLeafRoot(h, &slots)
+		}
+	}
+	var wg sync.WaitGroup
+	for worker := 1; worker < workers; worker++ {
+		wg.Add(1)
+		go func(from, to int) {
+			defer wg.Done()
+			compute(from, to)
+		}(leaves*worker/workers, leaves*(worker+1)/workers)
+	}
+	compute(0, leaves/workers)
+	wg.Wait()
 }
 
 func (r *rangeVerifier) node(level int, base, count uint64) (Digest, error) {
+	if level == 0 && len(r.leafRoots) != 0 {
+		leaf := base / Capacity
+		if leaf >= r.firstLeaf && leaf-r.firstLeaf < uint64(len(r.leafRoots)) {
+			return r.leafRoots[leaf-r.firstLeaf], nil
+		}
+	}
 	width := uint64(1)
 	if level > 0 {
 		width = recordWidth(level - 1)
@@ -42,6 +128,9 @@ func (r *rangeVerifier) node(level int, base, count uint64) (Digest, error) {
 			}
 			slots[i] = r.h.slot(key, d)
 		}
+	}
+	if level == 0 && first == 0 && last == Capacity {
+		return fullLeafRoot(r.h, &slots), nil
 	}
 	var visit func(int, int, int) (Digest, error)
 	visit = func(start, size, height int) (Digest, error) {
@@ -96,11 +185,23 @@ func VerifyRange(trustedRoot Digest, state State, lo, hi Key, rows []Record, pro
 		headers = append(headers, *proof.Before)
 		start--
 	}
+	extraWorkers := takeRangeWorkers(len(rows))
+	if extraWorkers > 0 {
+		defer func() {
+			for i := 0; i < extraWorkers; i++ {
+				<-rangeWorkerSlots
+			}
+		}()
+	}
 	for _, row := range rows {
 		if row.Key.Compare(lo) < 0 || row.Key.Compare(hi) > 0 {
 			return badProof("result is outside range")
 		}
-		headers = append(headers, RecordHeader{Key: row.Key, ValueHash: h.sum(row.Value)})
+		header := RecordHeader{Key: row.Key}
+		if extraWorkers == 0 {
+			header.ValueHash = h.sum(row.Value)
+		}
+		headers = append(headers, header)
 	}
 	if proof.After != nil {
 		if proof.After.Key.Compare(hi) <= 0 {
@@ -122,6 +223,9 @@ func VerifyRange(trustedRoot Digest, state State, lo, hi Key, rows []Record, pro
 		}
 	}
 	r := rangeVerifier{h: h, empty: h.empty(), proof: proof, start: start, end: end, headers: headers}
+	if extraWorkers > 0 {
+		r.prepareLeafRoots(rows, a, extraWorkers+1)
+	}
 	if start < q*Capacity && end > 0 {
 		d, err := r.node(rootLevel(q), 0, q*Capacity)
 		if err != nil {

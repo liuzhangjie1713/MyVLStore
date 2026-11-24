@@ -11,18 +11,20 @@ import (
 	"time"
 
 	"VLStore/engine"
+	"VLStore/memtable/bmbtree"
 	"VLStore/model"
 )
 
 type verifyResult struct {
-	Status          string `json:"status"`
-	Error           string `json:"error,omitempty"`
-	VerifiedRecords uint64 `json:"verified_records"`
-	Chunks          uint64 `json:"chunks"`
-	OpenNS          int64  `json:"open_ns"`
-	VerifyNS        int64  `json:"verify_ns"`
-	ContentSHA256   string `json:"content_sha256"`
-	RootHex         string `json:"root_hex"`
+	Status          string   `json:"status"`
+	Error           string   `json:"error,omitempty"`
+	VerifiedRecords uint64   `json:"verified_records"`
+	Chunks          uint64   `json:"chunks"`
+	OpenNS          int64    `json:"open_ns"`
+	VerifyNS        int64    `json:"verify_ns"`
+	ContentSHA256   string   `json:"content_sha256"`
+	RootHex         string   `json:"root_hex"`
+	MainRoots       []string `json:"component_main_roots,omitempty"`
 }
 
 func verify(input string) (out verifyResult, err error) {
@@ -61,6 +63,13 @@ func verify(input string) (out verifyResult, err error) {
 	}
 	out.RootHex = saved.RootHex
 	snapshot := e.Snapshot()
+	for _, component := range e.Components() {
+		state, ok := component.View.Checkpoint().(bmbtree.State)
+		if !ok {
+			return out, errors.New("expected BMB checkpoint")
+		}
+		out.MainRoots = append(out.MainRoots, hex.EncodeToString(state.MainRoot[:]))
+	}
 	verifier := engine.Verifier{}
 	expected := make([]byte, saved.Options.ValueSize)
 	digest := sha256.New()

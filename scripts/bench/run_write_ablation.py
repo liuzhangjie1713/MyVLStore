@@ -33,7 +33,11 @@ def fingerprint():
     return {str(p.relative_to(REPO)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)}
 
 
-def matrix(pilot):
+def matrix(pilot, tail_workload=False):
+    if tail_workload:
+        # Leave a nonempty tail in the saved checkpoint and include a bulk run.
+        return [(32768 + 13 if pilot else 131072 + 13, batch, 128)
+                for batch in (1, 4, 8, 32, 1000)]
     if pilot:
         return [(10000, 100, 128), (10000, 100, 4096)]
     return [(10000, 100, 128), (100000, 100, 128), (1000000, 100, 128),
@@ -76,6 +80,7 @@ def summarize(output, rows, before, after):
     csv_file(output / "summary.csv", results)
     lines = [f"# SHA-256 写入消融：{before} → {after}", "",
              "5个固定种子、独立进程、配对比较；每个库均在独立进程完成全部正文与可信根证明核验。",
+             f"BMB 承诺版本 v{settings['bmb_versions']['before']} → v{settings['bmb_versions']['after']}。",
              f"吞吐包含最终Checkpoint；NoSync=false，逐批Sync={settings['sync_writes']}。CPU固定{settings['cpus']}，GOMAXPROCS=4。",
              "收益为各配对吞吐比的均值；区间为5个比值的95% t区间，不将批次样本当独立重复。", "",
              "| N | B | Value(B) | 配对数 | 前(条/s) | 后(条/s) | 收益±95%CI | 分配B/条(前→后) | CPU µs/条(前→后) |",
@@ -103,6 +108,8 @@ def main():
     parser.add_argument("--database-root", type=Path, required=True)
     parser.add_argument("--cpus", default="8,10,12,14")
     parser.add_argument("--pilot", action="store_true")
+    parser.add_argument("--tail-workload", action="store_true", help="compare frequent publication and complete-leaf writes")
+    parser.add_argument("--compact-tail", action="store_true", help="build the after group with BMB v3")
     parser.add_argument("--sync-writes", action="store_true")
     args = parser.parse_args()
     output, database = args.output.resolve(), args.database_root.resolve()
@@ -120,12 +127,14 @@ def main():
     flags = {"before": args.before, "after": args.after}
     sources = fingerprint()
     seeds = SEEDS[:1] if args.pilot else SEEDS
-    configs = matrix(args.pilot)
+    configs = matrix(args.pilot, args.tail_workload or args.compact_tail)
+    versions = {"before": 2, "after": 3 if args.compact_tail else 2}
     manifest = dict(status="running", schema=1, started_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip(),
                     binary_sha256=binary_hashes, binaries={k: str(v) for k, v in binaries.items()}, flags=flags,
                     source_sha256=sources, cpus=args.cpus, gomaxprocs=4, seeds=seeds, configs=configs,
-                    sync_writes=args.sync_writes, device=device, completed_runs=0, planned_runs=len(configs)*len(seeds)*2,
+                    sync_writes=args.sync_writes, bmb_versions=versions, device=device,
+                    completed_runs=0, planned_runs=len(configs)*len(seeds)*2,
                     confidence_interval="paired throughput ratios; t(df=4) 95% CI with five seeds",
                     database_policy="remove only this run's created database after successful full verification")
     save(output / "manifest.json", manifest)
@@ -143,7 +152,7 @@ def main():
             archive.add(REPO / relative, arcname=relative)
     (output / "tracked.diff").write_text(subprocess.check_output(["git", "diff", "HEAD"], cwd=REPO, text=True))
     environment = dict(os.environ, GOMAXPROCS="4", GOGC="100", GOMEMLIMIT="off")
-    rows, identities = [], {}
+    rows, content, roots, main_roots = [], {}, {}, {}
     rng = random.Random(20261103)
     try:
         for seed in seeds:
@@ -165,7 +174,10 @@ def main():
                          "-dir", str(db), "-output", str(run / "write.json")]
                 if args.sync_writes:
                     build.append("-sync-writes")
-                verify = ["taskset", "-c", args.cpus, str(binaries[variant]), "verify", "-input", str(run / "write.json"),
+                if versions[variant] == 3:
+                    build += ["-bmb-version", "3"]
+                verifier = binaries["after"] if args.compact_tail else binaries[variant]
+                verify = ["taskset", "-c", args.cpus, str(verifier), "verify", "-input", str(run / "write.json"),
                           "-output", str(run / "verify.json")]
                 print(json.dumps(dict(event="start", run=ident, completed=len(rows), total=manifest["planned_runs"])), flush=True)
                 for phase, command in (("build", build), ("verify", verify)):
@@ -177,6 +189,8 @@ def main():
                 result, check = [json.loads((run / fn).read_text()) for fn in ("write.json", "verify.json")]
                 assert result["status"] == check["status"] == "success"
                 assert result["state"]["Algorithm"] == 1
+                version = result["state"]["ActiveState"]["Version"]
+                assert version == versions[variant]
                 assert result["accepted_records"] == check["verified_records"] == n
                 assert result["root_hex"] == check["root_hex"]
                 assert result["configuration"]["no_sync"] is False
@@ -189,14 +203,17 @@ def main():
                     assert variant == "before" and args.before_binary and flags[variant] == "none"
                     assert result["configuration"]["value_hash_workers"] == 1
                 identity = (n, value, seed)
-                digest = (result["root_hex"], check["content_sha256"])
-                if identity in identities:
-                    assert identities[identity] == digest, "execution policy or batch size changed root/content"
-                identities[identity] = digest
+                assert content.setdefault(identity, check["content_sha256"]) == check["content_sha256"]
+                assert roots.setdefault((*identity, version), result["root_hex"]) == result["root_hex"]
+                if args.compact_tail:
+                    component_roots = check["component_main_roots"]
+                    assert len(component_roots) == n // 32768 + 1
+                    assert main_roots.setdefault(identity, component_roots) == component_roots
                 latency = result["batch_latency_ns"]
                 assert Path(result["latency_file"]).stat().st_size == latency["count"] * 8
                 resource, memory = result["resources_at_checkpoint"], result["go_memory"]
                 row = dict(run_id=ident, variant=variant, seed=seed, records=n, batch=batch, value_size=value,
+                           bmb_version=version,
                            optimizations=flags[variant], records_per_second=result["records_per_second"],
                            build_s=result["timing"]["build_ns"] / 1e9, checkpoint_ms=result["timing"]["checkpoint_ns"] / 1e6,
                            batch_p95_us=latency["p95"] / 1000, batch_p99_us=latency["p99"] / 1000,

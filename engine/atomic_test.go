@@ -173,6 +173,9 @@ func TestAtomicBatchCrashProcess(t *testing.T) {
 		cfg := DefaultConfig(directory)
 		cfg.CreateIfMissing = true
 		cfg.WriteBufferSize = testBufferSize(t, 96)
+		if os.Getenv("VLSTORE_ATOMIC_COMPACT_TAIL") == "true" {
+			cfg.BMBVersion = bmbtree.CompactTailVersion
+		}
 		e, err := Open(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -228,11 +231,16 @@ func crashBatchDatabase(t *testing.T, synced bool) (Config, State) {
 
 func crashBatchDatabaseAt(t *testing.T, synced bool, count int, checkpoint bool) (Config, State) {
 	t.Helper()
+	return crashBatchDatabaseWithTail(t, synced, count, checkpoint, false)
+}
+
+func crashBatchDatabaseWithTail(t *testing.T, synced bool, count int, checkpoint, compactTail bool) (Config, State) {
+	t.Helper()
 	cfg := testConfig(t)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestAtomicBatchCrashProcess$")
 	cmd.Env = append(os.Environ(), "VLSTORE_ATOMIC_CRASH_DIR="+cfg.Directory,
 		fmt.Sprintf("VLSTORE_ATOMIC_SYNC=%t", synced), fmt.Sprintf("VLSTORE_ATOMIC_COUNT=%d", count),
-		fmt.Sprintf("VLSTORE_ATOMIC_CHECKPOINT=%t", checkpoint))
+		fmt.Sprintf("VLSTORE_ATOMIC_CHECKPOINT=%t", checkpoint), fmt.Sprintf("VLSTORE_ATOMIC_COMPACT_TAIL=%t", compactTail))
 	output, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 42 {
@@ -243,6 +251,65 @@ func crashBatchDatabaseAt(t *testing.T, synced bool, count int, checkpoint bool)
 		t.Fatalf("child state: %v\n%s", err, output)
 	}
 	return cfg, state
+}
+
+func TestCompactTailCrashAndFrozenIndexRecovery(t *testing.T) {
+	for _, torn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("torn=%t", torn), func(t *testing.T) {
+			cfg, complete := crashBatchDatabaseWithTail(t, true, 320, true, true)
+			want := complete
+			if torn {
+				saved, err := readManifest(cfg.Directory)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = saved.State
+				path := componentPath(cfg.Directory, 4, ".vlog")
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(path, info.Size()-1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e, err := Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.State() != want || e.State().ActiveState.Version != bmbtree.CompactTailVersion {
+				t.Fatal("lost committed compact state or recovered a torn batch")
+			}
+			assertAtomicHistory(t, e.Snapshot(), indexRows(int(want.TotalRecords)))
+			if torn {
+				if _, err := e.AppendBatchWithOptions(indexRows(320)[want.TotalRecords:], WriteOptions{Sync: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+			wrong := cfg
+			wrong.BMBVersion = bmbtree.ProtocolVersion
+			if reopened, err := Open(wrong); err == nil {
+				reopened.Close()
+				t.Fatal("opened a compact database with a padded format override")
+			}
+			if err := os.Remove(componentPath(cfg.Directory, 1, ".idx")); err != nil {
+				t.Fatal(err)
+			}
+			cfg.ExpectedRoot = &complete.Root
+			e, err = Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			if e.State() != complete || !e.Components()[0].OnDisk {
+				t.Fatal("compact recovery did not rebuild the original frozen root")
+			}
+			assertAtomicHistory(t, e.Snapshot(), indexRows(320))
+		})
+	}
 }
 
 func TestRecoveryDiscardsAllFragmentsOfTornBatch(t *testing.T) {

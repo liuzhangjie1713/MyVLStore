@@ -32,7 +32,8 @@ def audit(directory):
         assert hashlib.sha256((directory / "before-source.tar.gz").read_bytes()).hexdigest() == manifest["before_source_archive_sha256"]
     for variant, digest in manifest["binary_sha256"].items():
         assert hashlib.sha256(Path(manifest["binaries"][variant]).read_bytes()).hexdigest() == digest
-    identities, verified = {}, 0
+    content, roots, main_roots, verified = {}, {}, {}, 0
+    versions = manifest.get("bmb_versions", {"before": 2, "after": 2})
     for row in rows:
         run = directory / "runs" / row["run_id"]
         result, check = [json.loads((run / name).read_text()) for name in ("write.json", "verify.json")]
@@ -40,6 +41,8 @@ def audit(directory):
         assert result["status"] == check["status"] == "success"
         assert result["accepted_records"] == result["state"]["TotalRecords"] == check["verified_records"] == n
         assert result["state"]["Algorithm"] == 1 and result["state"]["MaxCompRecords"] == 32768
+        version = result["state"]["ActiveState"]["Version"]
+        assert version == versions[row["variant"]] == int(row.get("bmb_version", 2))
         assert result["root_hex"] == check["root_hex"] == row["root_hex"]
         assert result["configuration"]["no_sync"] is False
         assert result["configuration"]["sync_writes"] == manifest["sync_writes"]
@@ -54,8 +57,13 @@ def audit(directory):
             assert row["variant"] == "before" and mask == 0
             assert result["configuration"]["value_hash_workers"] == 1
         identity = n, v, seed
-        digest = result["root_hex"], check["content_sha256"]
-        assert identities.setdefault(identity, digest) == digest
+        assert check["content_sha256"] == row["content_sha256"]
+        assert content.setdefault(identity, check["content_sha256"]) == check["content_sha256"]
+        assert roots.setdefault((*identity, version), result["root_hex"]) == result["root_hex"]
+        if versions["before"] != versions["after"]:
+            component_roots = check["component_main_roots"]
+            assert len(component_roots) == n // 32768 + 1
+            assert main_roots.setdefault(identity, component_roots) == component_roots
         stats, storage = result["after_stats"], result["storage"]
         frozen = n // 32768
         assert storage["vlog_bytes"] == n * (20 + v) + 8 * (frozen + 1) + 64 * stats["BatchFragments"]
@@ -99,15 +107,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", nargs="+", type=Path)
     args = parser.parse_args()
-    identities = {}
+    content, roots = {}, {}
     for directory in args.directories:
         print(json.dumps(dict(directory=str(directory), **audit(directory.resolve()))))
         with (directory / "raw.csv").open() as source:
             for row in csv.DictReader(source):
                 key = tuple(int(row[k]) for k in ("records", "value_size", "seed"))
-                digest = row["root_hex"], row["content_sha256"]
-                assert identities.setdefault(key, digest) == digest, "cross-stage root or content mismatch"
-    print(json.dumps(dict(cross_stage_root_content="passed", unique_inputs=len(identities))))
+                version = int(row.get("bmb_version", 2))
+                assert content.setdefault(key, row["content_sha256"]) == row["content_sha256"], "cross-stage content mismatch"
+                assert roots.setdefault((*key, version), row["root_hex"]) == row["root_hex"], "cross-stage root mismatch"
+    print(json.dumps(dict(cross_stage_root_content="passed", unique_inputs=len(content))))
 
 
 if __name__ == "__main__":

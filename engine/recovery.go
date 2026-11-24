@@ -139,7 +139,7 @@ func (e *Engine) recoverTail(manifest datasetManifest) error {
 			} else if err != nil {
 				return err
 			} else {
-				tree, err := bmbtree.New(id, start, e.memoryConfig(), values)
+				tree, err := bmbtree.NewWithVersion(id, start, e.memoryConfig(), values, e.cfg.BMBVersion)
 				if err != nil {
 					return err
 				}
@@ -180,7 +180,7 @@ func (e *Engine) memoryConfig() memtable.Config {
 }
 
 func (e *Engine) restoreTree(values *disktable.ValueFile, id, start, end, count uint64) (*bmbtree.Tree, error) {
-	tree, err := bmbtree.New(id, start, e.memoryConfig(), values)
+	tree, err := bmbtree.NewWithVersion(id, start, e.memoryConfig(), values, e.cfg.BMBVersion)
 	if err != nil {
 		return nil, err
 	}

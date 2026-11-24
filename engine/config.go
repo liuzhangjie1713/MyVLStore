@@ -37,6 +37,7 @@ type Config struct {
 	FlushQueueDepth    int             // waiting jobs; excludes the one running Flush
 	ReadCacheSize      uint64          // shared pinned and LRU page budget; zero disables caching
 	Algorithm          model.Algorithm // zero accepts the saved algorithm, or selects SHA256 for a new database
+	BMBVersion         uint8           // zero accepts the saved version, or selects the default for a new database
 	ValueHashWorkers   int
 	WriteOptimizations WriteOptimizations
 	Flush              disktable.FlushOptions

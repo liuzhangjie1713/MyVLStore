@@ -10,12 +10,18 @@ type microRef struct {
 	node  int
 }
 
+const (
+	oldMainRoot = -1
+	oldTailRoot = -2
+)
+
 type consistencyPlan struct {
 	old, next State
 	sameMain  bool
 	knownMain bool
+	knownTail bool
 	prefix    []microRef
-	shared    map[microRef]int // -1 is the authenticated old full Main root
+	shared    map[microRef]int // proof index or an already authenticated root
 	suffix    []microRef
 	keyEnds   []uint64
 	keys      map[uint64]Key // indexed by one-past-record position
@@ -46,16 +52,40 @@ func newConsistencyPlan(old, next State) (*consistencyPlan, error) {
 		p.collectOld(rootLevel(old.RecordCount/Capacity), 0, old.RecordCount/Capacity*Capacity, 1, 0, Capacity)
 	}
 	if m := old.RecordCount % Capacity; m > 0 {
-		p.collectOld(0, old.RecordCount/Capacity*Capacity, m, 1, 0, Capacity)
+		base := old.RecordCount - m
+		if old.Version == CompactTailVersion && m&(m-1) == 0 {
+			p.shared[refAt(0, base, leafNode(0, int(m)))] = oldTailRoot
+			p.knownTail = true
+		} else {
+			p.collectOld(0, base, m, 1, 0, Capacity)
+		}
 	}
 	if !p.sameMain {
 		p.collectNew(rootLevel(next.RecordCount/Capacity), 0, next.RecordCount/Capacity*Capacity, 1, 0, Capacity)
 	}
 	// A wholly new Buffer already has an authenticated root in next State.
 	if m := next.RecordCount % Capacity; m > 0 && next.RecordCount/Capacity*Capacity < old.RecordCount {
-		p.collectNew(0, next.RecordCount/Capacity*Capacity, m, 1, 0, Capacity)
+		base := next.RecordCount - m
+		if next.Version == CompactTailVersion {
+			p.collectTailSuffix(base, int(old.RecordCount-base), int(m))
+		} else {
+			p.collectNew(0, base, m, 1, 0, Capacity)
+		}
 	}
 	return p, nil
+}
+
+// An active compact tail only caches full aligned subtrees. Enumerate the
+// maximal ones within the new-only interval, in left-to-right order.
+func (p *consistencyPlan) collectTailSuffix(base uint64, start, end int) {
+	for start < end {
+		width := 1
+		for start%(2*width) == 0 && start+2*width <= end {
+			width *= 2
+		}
+		p.suffix = append(p.suffix, refAt(0, base, leafNode(start, width)))
+		start += width
+	}
 }
 
 func childWidth(level int) uint64 {
@@ -79,7 +109,7 @@ func (p *consistencyPlan) collectOld(level int, base, count uint64, node int, st
 	if (start+size)*width <= count {
 		ref := refAt(level, base, node)
 		if node == 1 && base == 0 && count == p.old.RecordCount/Capacity*Capacity {
-			p.shared[ref], p.knownMain = -1, true
+			p.shared[ref], p.knownMain = oldMainRoot, true
 		} else {
 			p.shared[ref] = len(p.prefix)
 			p.prefix = append(p.prefix, ref)

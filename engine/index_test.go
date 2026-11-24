@@ -19,8 +19,14 @@ import (
 
 func indexEngine(t testing.TB, a model.Algorithm) *Engine {
 	t.Helper()
+	return indexEngineWithVersion(t, a, bmbtree.ProtocolVersion)
+}
+
+func indexEngineWithVersion(t testing.TB, a model.Algorithm, version uint8) *Engine {
+	t.Helper()
 	cfg := testConfig(t)
 	cfg.Algorithm = a
+	cfg.BMBVersion = version
 	cfg.Flush.NoSync = true
 	e, err := Open(cfg)
 	if err != nil {
@@ -73,9 +79,17 @@ func cloneConsistency(p ConsistencyProof) ConsistencyProof {
 	return out
 }
 func TestGlobalQueriesAndEverySavedCheckpoint(t *testing.T) {
-	for _, a := range []model.Algorithm{model.SHA256, model.BLAKE3} {
-		t.Run(fmt.Sprint(a), func(t *testing.T) {
-			e := indexEngine(t, a)
+	for _, tc := range []struct {
+		algorithm model.Algorithm
+		version   uint8
+	}{
+		{model.SHA256, bmbtree.ProtocolVersion},
+		{model.BLAKE3, bmbtree.ProtocolVersion},
+		{model.SHA256, bmbtree.CompactTailVersion},
+		{model.BLAKE3, bmbtree.CompactTailVersion},
+	} {
+		t.Run(fmt.Sprintf("hash%d/v%d", tc.algorithm, tc.version), func(t *testing.T) {
+			e := indexEngineWithVersion(t, tc.algorithm, tc.version)
 			rows := indexRows(1553)
 			views := []*Snapshot{e.Snapshot()}
 			pos := 0
@@ -166,6 +180,34 @@ func valueReads(e *Engine) uint64 {
 		reads += file.IOStats().ReadCalls
 	}
 	return reads
+}
+
+func TestCompactTailRejectsMixedComponentVersions(t *testing.T) {
+	legacy := indexEngineWithVersion(t, model.SHA256, bmbtree.ProtocolVersion)
+	compact := indexEngineWithVersion(t, model.SHA256, bmbtree.CompactTailVersion)
+	empty := legacy.State()
+	rows := indexRows(int(legacy.State().MaxCompRecords))
+	if _, err := compact.AppendBatch(rows); err != nil {
+		t.Fatal(err)
+	}
+	next := compact.State()
+	if _, err := compact.Snapshot().ProveConsistency(empty); err == nil {
+		t.Fatal("generated a proof across formats from an empty database")
+	}
+	p := ConsistencyProof{Version: globalProofVersion}
+	if (Verifier{}).VerifyConsistency(empty.Root, empty, next.Root, next, p) == nil {
+		t.Fatal("accepted an empty history from the padded format")
+	}
+	if _, err := legacy.AppendBatch(rows); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := localState(legacy.Components()[0].View.Checkpoint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := frozenDescriptor(0, cp, next); err == nil {
+		t.Fatal("accepted a padded frozen component in a compact database")
+	}
 }
 func designRows(n int) []model.Record {
 	rows := make([]model.Record, n)

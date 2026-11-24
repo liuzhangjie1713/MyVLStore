@@ -14,6 +14,14 @@ type RangeProof struct {
 	Keys    []Key
 }
 
+// RangeProofVersion returns the range proof format for a validated state.
+func (s State) RangeProofVersion() uint8 {
+	if s.Version == CompactTailVersion {
+		return 2
+	}
+	return 1
+}
+
 func (v *Reader) ProveRange(lo, hi Key) ([]Record, RangeProof, error) {
 	return v.proveRange(lo, hi, nil)
 }
@@ -39,7 +47,7 @@ func (v *Reader) proveRange(lo, hi Key, stats *QueryStats) ([]Record, RangeProof
 		stats.Locate = time.Since(started)
 		started = time.Now()
 	}
-	proof := RangeProof{Version: 1, Start: a}
+	proof := RangeProof{Version: v.state.RangeProofVersion(), Start: a}
 	left, right := a, b
 	if a > 0 {
 		e, err := qread.entryAt(a - 1)
@@ -64,7 +72,9 @@ func (v *Reader) proveRange(lo, hi Key, stats *QueryStats) ([]Record, RangeProof
 		}
 	}
 	if v.buffer != nil && right > q*Capacity {
-		if err := qread.proveNode(0, uint32(q), q*Capacity, v.state.RecordCount%Capacity, left, right, &proof); err != nil {
+		if v.state.Version == CompactTailVersion {
+			proof.Hashes = v.buffer.proveCompactTail(hashing{v.state.Algorithm}, q*Capacity, left, right, proof.Hashes)
+		} else if err := qread.proveNode(0, uint32(q), q*Capacity, v.state.RecordCount%Capacity, left, right, &proof); err != nil {
 			return nil, RangeProof{}, err
 		}
 	}
@@ -93,6 +103,22 @@ func (p RangeProof) PayloadBytes() int {
 		n += 48
 	}
 	return n // canonical fields, excluding transport framing/array lengths
+}
+
+func (p *Page) proveCompactTail(h hashing, base, lo, hi uint64, hashes []Digest) []Digest {
+	var visit func(int, int)
+	visit = func(start, count int) {
+		a, b := base+uint64(start), base+uint64(start+count)
+		if b <= lo || hi <= a {
+			hashes = append(hashes, p.compactHash(start, count, h))
+		} else if lo > a || b > hi {
+			split := compactSplit(count)
+			visit(start, split)
+			visit(start+split, count-split)
+		}
+	}
+	visit(0, p.count())
+	return hashes
 }
 
 func (v *readSession) proveNode(level int, id uint32, base, count, lo, hi uint64, out *RangeProof) error {

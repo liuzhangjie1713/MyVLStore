@@ -13,20 +13,20 @@ func (next *View) appendPreparedLeaves(old *View, prepared *PreparedBatch, h has
 	next.state.RecordCount += uint64(len(entries))
 	q := old.state.RecordCount / Capacity
 	pos := 0
+	compact := next.state.Version == CompactTailVersion
 	if old.buffer != nil {
 		buffer := new(Page)
 		*buffer = *old.buffer
 		next.stats.OldPagesCopied++
-		var dirty uint32
+		first := buffer.count()
 		for pos < len(entries) && buffer.count() < Capacity {
 			i := buffer.count()
 			buffer.putLeafHashed(i, entries[pos], slots[pos], &next.stats)
-			dirty |= uint32(1) << uint(i)
 			pos++
 		}
-		buffer.rehash(dirty, h, &next.stats)
+		root := buffer.rehashLeaf(first, compact, h, &next.stats)
 		if buffer.count() != Capacity {
-			next.buffer, next.state.BufferRoot = buffer, buffer.hash(1)
+			next.buffer, next.state.BufferRoot = buffer, root
 			return q
 		}
 		next.arenas[0][q] = *buffer
@@ -78,14 +78,11 @@ func (next *View) appendPreparedLeaves(old *View, prepared *PreparedBatch, h has
 		return q
 	}
 	buffer := newPage(0, uint32(q), h)
-	var dirty uint32
 	for pos < len(entries) {
 		i := buffer.count()
 		buffer.putLeafHashed(i, entries[pos], slots[pos], &next.stats)
-		dirty |= uint32(1) << uint(i)
 		pos++
 	}
-	buffer.rehash(dirty, h, &next.stats)
-	next.buffer, next.state.BufferRoot = buffer, buffer.hash(1)
+	next.buffer, next.state.BufferRoot = buffer, buffer.rehashLeaf(0, compact, h, &next.stats)
 	return q
 }

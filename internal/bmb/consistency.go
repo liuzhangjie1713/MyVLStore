@@ -1,6 +1,16 @@
 package bmb
 
-const consistencyVersion uint8 = 2
+const (
+	consistencyVersion            uint8 = 2
+	compactTailConsistencyVersion uint8 = 3
+)
+
+func (s State) consistencyProofVersion() uint8 {
+	if s.Version == CompactTailVersion {
+		return compactTailConsistencyVersion
+	}
+	return consistencyVersion
+}
 
 // ConsistencyProof shares maximal unchanged micro-tree hashes between both
 // reconstructions. Suffix contains new-only hashes. Keys contains only maxima
@@ -36,7 +46,7 @@ func (v *Reader) ProveConsistency(old State) (ConsistencyProof, error) {
 	if !sameComponent(old, v.state) || old.RecordCount > v.state.RecordCount {
 		return ConsistencyProof{}, ErrProof
 	}
-	proof := ConsistencyProof{Version: consistencyVersion}
+	proof := ConsistencyProof{Version: v.state.consistencyProofVersion()}
 	if old.RecordCount == v.state.RecordCount {
 		if old != v.state {
 			return ConsistencyProof{}, ErrProof
@@ -84,6 +94,36 @@ type compactReader struct {
 	suffixPos     int
 	sharedSeen    []bool
 	knownMainSeen bool
+	knownTailSeen bool
+}
+
+func (r *compactReader) sharedHash(ref microRef) (Digest, bool) {
+	i, ok := r.plan.shared[ref]
+	if !ok {
+		return Digest{}, false
+	}
+	switch i {
+	case oldMainRoot:
+		r.knownMainSeen = r.knownMainSeen || r.newView
+		return r.plan.old.MainRoot, true
+	case oldTailRoot:
+		r.knownTailSeen = r.knownTailSeen || r.newView
+		return r.plan.old.BufferRoot, true
+	default:
+		if r.newView {
+			r.sharedSeen[i] = true
+		}
+		return r.proof.Prefix[i], true
+	}
+}
+
+func (r *compactReader) suffixHash(ref microRef) (Digest, error) {
+	if r.suffixPos >= len(r.plan.suffix) || r.plan.suffix[r.suffixPos] != ref {
+		return Digest{}, badProof("missing new-only micro subtree")
+	}
+	d := r.proof.Suffix[r.suffixPos]
+	r.suffixPos++
+	return d, nil
 }
 
 func (r *compactReader) micro(level int, base, count uint64, node int, start, size uint64, height int) (Digest, error) {
@@ -92,25 +132,11 @@ func (r *compactReader) micro(level int, base, count uint64, node int, start, si
 		return r.empty[height], nil
 	}
 	ref := refAt(level, base, node)
-	if i, ok := r.plan.shared[ref]; ok {
-		if i == -1 {
-			if r.newView {
-				r.knownMainSeen = true
-			}
-			return r.plan.old.MainRoot, nil
-		}
-		if r.newView {
-			r.sharedSeen[i] = true
-		}
-		return r.proof.Prefix[i], nil
+	if d, ok := r.sharedHash(ref); ok {
+		return d, nil
 	}
 	if r.newView && base+start*width >= r.plan.old.RecordCount {
-		if r.suffixPos >= len(r.plan.suffix) || r.plan.suffix[r.suffixPos] != ref {
-			return Digest{}, badProof("missing new-only micro subtree")
-		}
-		d := r.proof.Suffix[r.suffixPos]
-		r.suffixPos++
-		return d, nil
+		return r.suffixHash(ref)
 	}
 	if size > 1 {
 		a, err := r.micro(level, base, count, node*2, start, size/2, height-1)
@@ -138,6 +164,31 @@ func (r *compactReader) micro(level int, base, count uint64, node int, start, si
 	return r.h.slot(key, d), nil
 }
 
+func (r *compactReader) tail(base uint64, start, count int) (Digest, error) {
+	if count&(count-1) == 0 {
+		ref := refAt(0, base, leafNode(start, count))
+		if d, ok := r.sharedHash(ref); ok {
+			return d, nil
+		}
+		if r.newView && base+uint64(start) >= r.plan.old.RecordCount {
+			return r.suffixHash(ref)
+		}
+	}
+	if count == 1 {
+		return Digest{}, badProof("missing shared record commitment")
+	}
+	split := compactSplit(count)
+	left, err := r.tail(base, start, split)
+	if err != nil {
+		return Digest{}, err
+	}
+	right, err := r.tail(base, start+split, count-split)
+	if err != nil {
+		return Digest{}, err
+	}
+	return r.h.pair(left, right), nil
+}
+
 func (r *compactReader) state(s State) error {
 	q, m := s.RecordCount/Capacity, s.RecordCount%Capacity
 	main, buffer := r.h.sum(nil), r.empty[5]
@@ -154,7 +205,11 @@ func (r *compactReader) state(s State) error {
 		if r.newView && q*Capacity >= r.plan.old.RecordCount {
 			buffer = s.BufferRoot // wholly new Buffer cannot alter the prefix
 		} else {
-			buffer, err = r.micro(0, q*Capacity, m, 1, 0, Capacity, 5)
+			if s.Version == CompactTailVersion {
+				buffer, err = r.tail(q*Capacity, 0, int(m))
+			} else {
+				buffer, err = r.micro(0, q*Capacity, m, 1, 0, Capacity, 5)
+			}
 			if err != nil {
 				return err
 			}
@@ -176,7 +231,7 @@ func VerifyConsistency(oldRoot Digest, old State, nextRoot Digest, next State, p
 	if err := checkStateRoot(nextRoot, next); err != nil {
 		return err
 	}
-	if proof.Version != consistencyVersion || !sameComponent(old, next) || old.RecordCount > next.RecordCount {
+	if proof.Version != old.consistencyProofVersion() || !sameComponent(old, next) || old.RecordCount > next.RecordCount {
 		return ErrProof
 	}
 	if old.RecordCount == next.RecordCount || old.RecordCount == 0 {
@@ -207,7 +262,7 @@ func VerifyConsistency(oldRoot Digest, old State, nextRoot Digest, next State, p
 	if err := r.state(next); err != nil {
 		return err
 	}
-	if r.suffixPos != len(proof.Suffix) || plan.knownMain && !r.knownMainSeen {
+	if r.suffixPos != len(proof.Suffix) || plan.knownMain && !r.knownMainSeen || plan.knownTail && !r.knownTailSeen {
 		return badProof("unused consistency material")
 	}
 	for _, seen := range r.sharedSeen {

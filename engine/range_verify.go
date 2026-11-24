@@ -14,7 +14,7 @@ func verifyPart(root model.Digest, cp bmbtree.State, lo, hi model.Key, rows []mo
 		if w.Proof != nil || uint64(len(rows)) != cp.RecordCount {
 			return badProof("invalid full component result")
 		}
-		p = bmbtree.RangeProof{Version: 1}
+		p = bmbtree.RangeProof{Version: cp.RangeProofVersion()}
 	} else {
 		if w.Proof == nil {
 			return badProof("missing boundary proof")

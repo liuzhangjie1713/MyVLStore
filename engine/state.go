@@ -119,7 +119,7 @@ func frozenDescriptor(index uint64, cp bmbtree.State, s State) (Descriptor, erro
 	if err := validateDescriptor(d, index, s); err != nil {
 		return Descriptor{}, err
 	}
-	if cp.MaxRecords != s.MaxCompRecords || cp.Algorithm != s.Algorithm {
+	if cp.MaxRecords != s.MaxCompRecords || cp.Algorithm != s.Algorithm || cp.Version != s.ActiveState.Version {
 		return Descriptor{}, badProof("component configuration mismatch")
 	}
 	return d, nil

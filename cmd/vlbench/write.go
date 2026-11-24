@@ -80,6 +80,10 @@ type buildResult struct {
 func engineConfig(o options) (engine.Config, error) {
 	cfg := engine.DefaultConfig(o.Directory)
 	cfg.CreateIfMissing, cfg.ErrorIfExists = true, true
+	if o.BMBVersion > 255 {
+		return cfg, errors.New("BMB checkpoint version exceeds one byte")
+	}
+	cfg.BMBVersion = uint8(o.BMBVersion)
 	if o.HashWorkers != 0 {
 		cfg.ValueHashWorkers = o.HashWorkers
 	}

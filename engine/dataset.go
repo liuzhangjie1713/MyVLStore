@@ -177,6 +177,10 @@ func (e *Engine) restore(manifest datasetManifest) error {
 	if err := state.validateWith(root, e.verifier); err != nil {
 		return err
 	}
+	if e.cfg.BMBVersion != 0 && e.cfg.BMBVersion != state.ActiveState.Version {
+		return errors.New("BMB checkpoint version does not match the saved database")
+	}
+	e.cfg.BMBVersion = state.ActiveState.Version
 	if manifest.ActiveLogEnd < disktable.ValueFileHeaderBytes || state.ActiveState.RecordCount == 0 && manifest.ActiveLogEnd != disktable.ValueFileHeaderBytes {
 		return model.ErrRecord
 	}
@@ -250,7 +254,7 @@ func (e *Engine) restore(manifest datasetManifest) error {
 		return disktable.ErrCorruptLog
 	}
 	memory := e.memoryConfig()
-	e.active, err = bmbtree.New(state.ActiveState.ComponentID, state.ActiveState.StartSeq, memory, values)
+	e.active, err = bmbtree.NewWithVersion(state.ActiveState.ComponentID, state.ActiveState.StartSeq, memory, values, e.cfg.BMBVersion)
 	if err != nil {
 		return err
 	}

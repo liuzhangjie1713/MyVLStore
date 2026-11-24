@@ -19,6 +19,7 @@ type options struct {
 	ValueSize          int
 	Seed               uint64
 	HashWorkers        int
+	BMBVersion         uint
 	WriteOptimizations string
 	SyncWrites         bool
 }
@@ -50,6 +51,9 @@ func run(args []string) error {
 		fs.IntVar(&o.ValueSize, "value-size", 128, "value bytes")
 		fs.Uint64Var(&o.Seed, "seed", 17, "deterministic input seed")
 		fs.IntVar(&o.HashWorkers, "value-hash-workers", 4, "maximum body hash workers")
+		if args[0] == "build" {
+			fs.UintVar(&o.BMBVersion, "bmb-version", 0, "BMB checkpoint version (0 or 2 for padded, 3 for compact tail)")
+		}
 		fs.StringVar(&o.WriteOptimizations, "write-optimizations", "parallel,overlap,reuse,auth", "comma-separated parallel,overlap,reuse,auth; none disables all")
 		fs.BoolVar(&o.SyncWrites, "sync-writes", false, "wait for durable logs before each atomic batch returns")
 	case "verify":

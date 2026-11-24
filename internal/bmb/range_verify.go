@@ -90,6 +90,35 @@ func (r *rangeVerifier) prepareLeafRoots(rows []Record, first uint64, workers in
 	wg.Wait()
 }
 
+func (r *rangeVerifier) sibling() (Digest, error) {
+	if r.hashPos == len(r.proof.Hashes) {
+		return Digest{}, badProof("missing sibling hash")
+	}
+	d := r.proof.Hashes[r.hashPos]
+	r.hashPos++
+	return d, nil
+}
+
+func (r *rangeVerifier) compactTail(base uint64, count int) (Digest, error) {
+	if base+uint64(count) <= r.start || r.end <= base {
+		return r.sibling()
+	}
+	if count == 1 {
+		head := r.headers[base-r.start]
+		return r.h.slot(head.Key, head.ValueHash), nil
+	}
+	split := compactSplit(count)
+	left, err := r.compactTail(base, split)
+	if err != nil {
+		return Digest{}, err
+	}
+	right, err := r.compactTail(base+uint64(split), count-split)
+	if err != nil {
+		return Digest{}, err
+	}
+	return r.h.pair(left, right), nil
+}
+
 func (r *rangeVerifier) node(level int, base, count uint64) (Digest, error) {
 	if level == 0 && len(r.leafRoots) != 0 {
 		leaf := base / Capacity
@@ -138,12 +167,7 @@ func (r *rangeVerifier) node(level int, base, count uint64) (Digest, error) {
 			return r.empty[height], nil
 		}
 		if start+size <= first || start >= last {
-			if r.hashPos == len(r.proof.Hashes) {
-				return Digest{}, badProof("missing sibling hash")
-			}
-			d := r.proof.Hashes[r.hashPos]
-			r.hashPos++
-			return d, nil
+			return r.sibling()
 		}
 		if size == 1 {
 			return slots[start], nil
@@ -168,7 +192,7 @@ func VerifyRange(trustedRoot Digest, state State, lo, hi Key, rows []Record, pro
 	if err := checkStateRoot(trustedRoot, state); err != nil {
 		return err
 	}
-	if lo.Compare(hi) > 0 || proof.Version != 1 || proof.Start > state.RecordCount || uint64(len(rows)) > state.RecordCount-proof.Start {
+	if lo.Compare(hi) > 0 || proof.Version != state.RangeProofVersion() || proof.Start > state.RecordCount || uint64(len(rows)) > state.RecordCount-proof.Start {
 		return ErrProof
 	}
 	a, b := proof.Start, proof.Start+uint64(len(rows))
@@ -236,7 +260,13 @@ func VerifyRange(trustedRoot Digest, state State, lo, hi Key, rows []Record, pro
 		}
 	}
 	if state.RecordCount%Capacity > 0 && end > q*Capacity {
-		d, err := r.node(0, q*Capacity, state.RecordCount%Capacity)
+		var d Digest
+		var err error
+		if state.Version == CompactTailVersion {
+			d, err = r.compactTail(q*Capacity, int(state.RecordCount%Capacity))
+		} else {
+			d, err = r.node(0, q*Capacity, state.RecordCount%Capacity)
+		}
 		if err != nil {
 			return err
 		}

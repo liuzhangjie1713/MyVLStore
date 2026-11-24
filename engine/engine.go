@@ -97,6 +97,9 @@ func Open(cfg Config) (_ *Engine, err error) {
 	if cfg.Directory == "" || cfg.FlushQueueDepth < 1 || cfg.WriteOptimizations & ^AllWriteOptimizations != 0 {
 		return nil, errors.New("invalid engine configuration")
 	}
+	if cfg.BMBVersion != 0 && cfg.BMBVersion != bmbtree.ProtocolVersion && cfg.BMBVersion != bmbtree.CompactTailVersion {
+		return nil, errors.New("unsupported BMB checkpoint version")
+	}
 	cfg.Flush.ReadOptions, err = budgetReadOptions(cfg.ReadCacheSize, cfg.Flush.ReadOptions)
 	if err != nil {
 		return nil, err
@@ -145,6 +148,9 @@ func Open(cfg Config) (_ *Engine, err error) {
 			return nil, err
 		}
 		e.cfg.Algorithm = algorithm
+		if e.cfg.BMBVersion == 0 {
+			e.cfg.BMBVersion = bmbtree.ProtocolVersion
+		}
 		e.index, e.verifier, err = newIndex(cfg.Index, algorithm)
 		if err != nil {
 			return nil, err
@@ -176,7 +182,7 @@ func (e *Engine) prepare(id, start uint64) (*bmbtree.Tree, *componentHandle, *di
 		return nil, nil, nil, err
 	}
 	memory := e.memoryConfig()
-	tree, err := bmbtree.New(id, start, memory, values)
+	tree, err := bmbtree.NewWithVersion(id, start, memory, values, e.cfg.BMBVersion)
 	if err != nil {
 		values.Close()
 		os.Remove(path)

@@ -29,8 +29,16 @@ type View struct {
 }
 
 func New(componentID, startSeq uint64, cfg Config, values ValueStore) (*Tree, error) {
+	return NewWithVersion(componentID, startSeq, cfg, values, ProtocolVersion)
+}
+
+// NewWithVersion creates a tree with the requested checkpoint format.
+func NewWithVersion(componentID, startSeq uint64, cfg Config, values ValueStore, version uint8) (*Tree, error) {
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
+	}
+	if !validVersion(version) {
+		return nil, errors.New("unsupported BMB checkpoint version")
 	}
 	if startSeq > ^uint64(0)-cfg.MaxRecords {
 		return nil, errors.New("sequence overflow")
@@ -40,7 +48,7 @@ func New(componentID, startSeq uint64, cfg Config, values ValueStore) (*Tree, er
 	}
 	h := hashing{cfg.Algorithm}
 	v := &View{values: values}
-	v.state = State{Version: ProtocolVersion, Algorithm: cfg.Algorithm, MaxRecords: cfg.MaxRecords, ComponentID: componentID, StartSeq: startSeq, MainRoot: h.sum(nil), BufferRoot: h.empty()[5]}
+	v.state = State{Version: version, Algorithm: cfg.Algorithm, MaxRecords: cfg.MaxRecords, ComponentID: componentID, StartSeq: startSeq, MainRoot: h.sum(nil), BufferRoot: h.empty()[5]}
 	q := cfg.MaxRecords / Capacity
 	for l := 0; l <= rootLevel(q); l++ {
 		count := pageCount(q, leafWidth(l))
@@ -161,28 +169,27 @@ func (t *Tree) restorePreparedLocked(old *View, prepared *PreparedBatch, refs []
 		} else {
 			buffer = newPage(0, uint32(old.state.RecordCount/Capacity), h)
 		}
-		var dirty uint32
+		first := buffer.count()
+		compact := next.state.Version == CompactTailVersion
 		q = old.state.RecordCount / Capacity
 		for _, e := range entries {
 			i := buffer.count()
 			buffer.putLeaf(i, e, h, &next.stats)
-			dirty |= uint32(1) << uint(i)
 			if buffer.count() == Capacity {
-				buffer.rehash(dirty, h, &next.stats)
+				buffer.rehashLeaf(first, compact, h, &next.stats)
 				// The only copy on promotion is into the final contiguous arena;
 				// the already computed leaf hash is reused without rehashing.
 				next.arenas[0][q] = *buffer
 				q++
 				next.stats.NewLeafPages++
 				buffer = newPage(0, uint32(q), h)
-				dirty = 0
+				first = 0
 			}
 		}
 		next.state.RecordCount += uint64(len(entries))
 		if next.state.RecordCount%Capacity > 0 {
-			buffer.rehash(dirty, h, &next.stats)
 			next.buffer = buffer
-			next.state.BufferRoot = buffer.hash(1)
+			next.state.BufferRoot = buffer.rehashLeaf(first, compact, h, &next.stats)
 		} else {
 			next.state.BufferRoot = h.empty()[5]
 		}

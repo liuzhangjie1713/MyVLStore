@@ -14,11 +14,12 @@ import (
 
 const (
 	// ProtocolVersion identifies the metadata-bound component commitment.
-	ProtocolVersion uint8 = 2
-	PageBytes             = 4096
-	Capacity              = 32
-	MaxHeight             = 4
-	MaxRecords            = 1 << 20
+	ProtocolVersion    uint8 = 2
+	CompactTailVersion uint8 = 3
+	PageBytes                = 4096
+	Capacity                 = 32
+	MaxHeight                = 4
+	MaxRecords               = 1 << 20
 )
 
 // Aliases keep the native algorithm API concise while sharing engine types.
@@ -106,8 +107,12 @@ func min64(a, b uint64) uint64 {
 	return b
 }
 
+func validVersion(version uint8) bool {
+	return version == ProtocolVersion || version == CompactTailVersion
+}
+
 func checkState(s State) error {
-	if s.Version != ProtocolVersion {
+	if !validVersion(s.Version) {
 		return badProof("unsupported checkpoint version")
 	}
 	if err := validateConfig(Config{Algorithm: s.Algorithm, MaxRecords: s.MaxRecords, ValueHashWorkers: 1}); err != nil {

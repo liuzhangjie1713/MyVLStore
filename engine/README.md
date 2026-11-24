@@ -6,6 +6,10 @@ AppendBatch 跨组件也整批一次发布；AppendBatchWithOptions 的 Sync=tru
 新库以带 CRC32C 的批次分片恢复，重开接纳完整批次并截断明确残缺的尾部；CRC 错误报错。
 旧 v1 库只读保留。Checkpoint 保存恢复边界和认证状态，不是同步批次的唯一耐久入口。
 
+`Config.BMBVersion` 选择建库时的组件承诺格式。缺省值 0 在新库使用 v2 补空尾页，在已有库沿用已保存的版本。
+设置 `bmbtree.CompactTailVersion`（3）可新建紧凑尾页库。v3 每批仍发布可核验根，尾页晋升复用满叶编码。
+重开时显式配置必须与检查点一致。一致性证明接受同格式的两个检查点。
+
 Config.WriteOptimizations 默认 AllWriteOptimizations，可按位关闭 ParallelRecordHash、OverlapLogWrite、
 ReuseWriteScratch、ParallelAuthentication；0选择参考路径。ValueHashWorkers 默认4，实际工作量较小时串行。
 同步调用期间借用只读输入，所有工作（含失败路径）结束后才返回；随后调用者可复用输入。

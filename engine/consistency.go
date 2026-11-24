@@ -34,7 +34,8 @@ func consistencyPart(view component.Snapshot, old bmbtree.State) (bmbtree.Consis
 	return bmbtree.ConsistencyProof{}, badProof("expected BMB consistency proof")
 }
 func checkTransition(old, next State) error {
-	if old.Algorithm != next.Algorithm || old.MaxCompRecords != next.MaxCompRecords || old.TotalRecords > next.TotalRecords {
+	if old.Algorithm != next.Algorithm || old.MaxCompRecords != next.MaxCompRecords ||
+		old.ActiveState.Version != next.ActiveState.Version || old.TotalRecords > next.TotalRecords {
 		return badProof("incompatible checkpoint transition")
 	}
 	if old.TotalRecords == next.TotalRecords {

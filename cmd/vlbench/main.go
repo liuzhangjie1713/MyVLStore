@@ -55,7 +55,7 @@ func run(args []string) error {
 			fs.UintVar(&o.BMBVersion, "bmb-version", 0, "BMB checkpoint version (0 or 2 for padded, 3 for compact tail)")
 		}
 		fs.StringVar(&o.WriteOptimizations, "write-optimizations", "parallel,overlap,reuse,auth", "comma-separated parallel,overlap,reuse,auth; none disables all")
-		fs.BoolVar(&o.SyncWrites, "sync-writes", false, "wait for durable logs before each atomic batch returns")
+		fs.BoolVar(&o.SyncWrites, "sync-writes", args[0] == "build", "wait for durable logs before each atomic batch returns")
 	case "verify":
 		fs.StringVar(&input, "input", "", "trusted build result from another process")
 	case "point":

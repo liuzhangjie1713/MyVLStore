@@ -13,7 +13,8 @@ Linux 单机实验，调用真实 engine，不改变存储引擎或默认同步�
     artifacts/bin/vlbench verify -input /tmp/vlstore-example-write.json -output /tmp/vlstore-example-verify.json
 
 路径必须是新的，输出文件必须放在数据库目录外。Flush 和最终 Checkpoint 默认同步；
-批次默认异步，传入 `-sync-writes` 后在每批成功返回前同步日志，批次响应包括同步耗时。
+批次默认在成功返回前同步日志，批次响应包括同步耗时。测量非逐批同步模式时，
+使用 `build -sync-writes=false`，吞吐仍计入最终 Checkpoint。
 记录 Topen/Tbuild/Tcreate/Tcheckpoint/Tclose，Tbuild 包含最后 Checkpoint。
 结果 configuration.sync_writes 显式记录确认语义；同步、异步结果使用不同输出目录。
 新库使用原子批次日志 VLSVLG02，每个组件内批次分片另占 64B；此前 VLSVLG01 结果是旧协议基线，
@@ -38,7 +39,8 @@ RSS由内核在Checkpoint后取得，包括运行时及延迟数组；Go堆字�
 默认10个配置：N=1万/10万/100万、正文32B/128B/1KiB/4KiB/64KiB和批次1/100/1000的规模、正文、批次切片；不是完整笛卡尔积。
 每配置两种策略、5个固定种子，共100次独立进程建库；顺序随机化，每库均在独立进程逐条核对正文与证明。
 数据库只在核验成功后清理，保留write/verify JSON、命令、日志、全部延迟样本、源码快照、二进制摘要与配对统计。
-吞吐包含最终Checkpoint，默认不逐批Sync；`--sync-writes`另测逐批耐久，结果标记实际语义。
+吞吐包含最终 Checkpoint。两套运行器默认逐批持久化，使用 `--no-sync-writes` 可切换到
+非逐批同步模式。复跑此前的非逐批同步实验时显式传入该选项，结果会记录实际模式。
 收益区间按5个配对吞吐比计算95% t区间；核验耗时不进入写入吞吐。
 已完成的分阶段结果见[写入流水线优化与消融实验](../../doc/写入流水线优化与消融实验-20261103.md)。
 

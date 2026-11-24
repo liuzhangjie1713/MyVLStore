@@ -63,11 +63,12 @@ func (s *ValueFile) appendFragment(start, count, first uint64, rows []model.Reco
 			return nil, model.ErrRecord
 		}
 		size += model.RecordHeaderBytes + uint64(len(row.Value))
-		model.EncodeRecordHeader(recordHeader[:], row)
-		crc.Write(recordHeader[:])
+		headerBytes := recordHeader[:]
 		if headers != nil {
-			copy(headers[i*model.RecordHeaderBytes:], recordHeader[:])
+			headerBytes = headers[i*model.RecordHeaderBytes : (i+1)*model.RecordHeaderBytes]
 		}
+		model.EncodeRecordHeader(headerBytes, row)
+		crc.Write(headerBytes)
 		crc.Write(row.Value)
 	}
 	if s.offset > uint64(1<<63-1)-FragmentHeaderBytes-size {
@@ -81,21 +82,44 @@ func (s *ValueFile) appendFragment(start, count, first uint64, rows []model.Reco
 	binary.BigEndian.PutUint32(header[48:52], crc.Sum32())
 	binary.BigEndian.PutUint32(header[4:8], crc32.Checksum(header[8:], castagnoli))
 	var refs []model.RecordRef
-	var buf []byte
-	capacity := min(ReadChunkBytes, int(size)+FragmentHeaderBytes)
 	if scratch == nil {
 		refs = make([]model.RecordRef, len(rows))
-		buf = make([]byte, 0, capacity)
 	} else {
 		if cap(scratch.refs) < len(rows) {
 			scratch.refs = make([]model.RecordRef, len(rows))
 		}
 		refs = scratch.refs[:len(rows)]
-		if cap(scratch.buf) < capacity {
-			scratch.buf = make([]byte, 0, capacity)
-		}
-		buf = scratch.buf[:0]
 	}
+	var err error
+	// Keep packing small records contiguously. For large fragments of large
+	// records, gathering headers and values avoids copying the value bodies.
+	if fragmentVectorWrites && scratch != nil && size >= ReadChunkBytes && size >= 1024*uint64(len(rows)) {
+		err = writeFragmentVectors(s.file, int64(s.offset), header[:], headers, rows, refs)
+	} else {
+		var buf []byte
+		capacity := min(ReadChunkBytes, int(size)+FragmentHeaderBytes)
+		if scratch == nil {
+			buf = make([]byte, 0, capacity)
+		} else {
+			if cap(scratch.buf) < capacity {
+				scratch.buf = make([]byte, 0, capacity)
+			}
+			buf = scratch.buf[:0]
+		}
+		err = s.writeBufferedFragment(header[:], headers, rows, refs, buf)
+	}
+	if err != nil {
+		if truncateErr := s.file.Truncate(int64(s.offset)); truncateErr != nil {
+			s.appendErr = errors.Join(err, truncateErr)
+		}
+		return nil, errors.Join(err, s.appendErr)
+	}
+	s.offset += FragmentHeaderBytes + size
+	s.size.Store(s.offset)
+	return refs, nil
+}
+
+func (s *ValueFile) writeBufferedFragment(header, headers []byte, rows []model.Record, refs []model.RecordRef, buf []byte) error {
 	end := s.offset
 	flush := func() error {
 		n, err := s.file.WriteAt(buf, int64(end))
@@ -119,15 +143,10 @@ func (s *ValueFile) appendFragment(start, count, first uint64, rows []model.Reco
 		}
 		return nil
 	}
-	rollback := func(err error) ([]model.RecordRef, error) {
-		if truncateErr := s.file.Truncate(int64(s.offset)); truncateErr != nil {
-			s.appendErr = errors.Join(err, truncateErr)
-		}
-		return nil, errors.Join(err, s.appendErr)
+	if err := write(header); err != nil {
+		return err
 	}
-	if err := write(header[:]); err != nil {
-		return rollback(err)
-	}
+	var recordHeader [model.RecordHeaderBytes]byte
 	offset := s.offset + FragmentHeaderBytes
 	for i, row := range rows {
 		headerBytes := recordHeader[:]
@@ -137,22 +156,18 @@ func (s *ValueFile) appendFragment(start, count, first uint64, rows []model.Reco
 			model.EncodeRecordHeader(headerBytes, row)
 		}
 		if err := write(headerBytes); err != nil {
-			return rollback(err)
+			return err
 		}
 		if err := write(row.Value); err != nil {
-			return rollback(err)
+			return err
 		}
 		refs[i] = model.RecordRef{Offset: offset, Size: model.RecordHeaderBytes + uint64(len(row.Value))}
 		offset += refs[i].Size
 	}
 	if len(buf) > 0 {
-		if err := flush(); err != nil {
-			return rollback(err)
-		}
+		return flush()
 	}
-	s.offset = end
-	s.size.Store(end)
-	return refs, nil
+	return nil
 }
 
 // ReadFragment validates both CRCs before returning rows. Recovery reads are

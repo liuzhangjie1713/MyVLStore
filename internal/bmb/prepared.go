@@ -10,6 +10,8 @@ type PreparedBatch struct {
 	hashed      bool
 	slots       []Digest
 	authWorkers int
+	leafFirst   int
+	leafHashes  []fullLeafHashes
 }
 
 func NewPreparedBatch(rows []Record, algorithm Algorithm) *PreparedBatch {
@@ -26,7 +28,7 @@ func NewPreparedBatch(rows []Record, algorithm Algorithm) *PreparedBatch {
 func (p *PreparedBatch) Records() []Record { return p.records }
 
 func (p *PreparedBatch) Hash(workers int) {
-	hashRecordsWithSlots(p.records, p.entries, p.slots, hashing{p.algorithm}, workers)
+	hashRecordsWithSlots(p.records, p.entries, p.slots, hashing{p.algorithm}, workers, p.leafFirst, p.leafHashes)
 	p.hashed = true
 }
 
@@ -36,6 +38,7 @@ func (p *PreparedBatch) ResetBorrowed(rows []Record, algorithm Algorithm) {
 	p.records, p.algorithm, p.hashed = rows, algorithm, false
 	p.authWorkers = 0
 	p.slots = p.slots[:0]
+	p.leafFirst, p.leafHashes = 0, p.leafHashes[:0]
 	if cap(p.entries) < len(rows) {
 		p.entries = make([]Entry, len(rows))
 	} else {
@@ -50,6 +53,7 @@ func (p *PreparedBatch) ResetBorrowed(rows []Record, algorithm Algorithm) {
 func (p *PreparedBatch) Release() {
 	p.records, p.hashed = nil, false
 	p.authWorkers = 0
+	p.leafFirst, p.leafHashes = 0, p.leafHashes[:0]
 	if cap(p.slots) > (1<<20)/32 {
 		p.slots = nil
 	} else {
@@ -59,6 +63,29 @@ func (p *PreparedBatch) Release() {
 		p.entries = nil
 	} else {
 		p.entries = p.entries[:0]
+	}
+}
+
+func firstFullLeaf(recordCount uint64) int {
+	return (Capacity - int(recordCount%Capacity)) % Capacity
+}
+
+// EnableLeafPrehash lets Hash compute the interior digests of independent full
+// leaves while the log is being written. The old tail still needs its Page.
+// Call after EnableAuthentication and before Hash.
+func (p *PreparedBatch) EnableLeafPrehash(recordCount uint64) {
+	const maxPrehashedLeaves = 1024 // less than 1 MiB of retained scratch
+	p.leafFirst = firstFullLeaf(recordCount)
+	p.leafHashes = p.leafHashes[:0]
+	full := (len(p.entries) - p.leafFirst) / Capacity
+	if p.authWorkers == 0 || full < minParallelFullLeaves {
+		return
+	}
+	full = min(full, maxPrehashedLeaves)
+	if cap(p.leafHashes) < full {
+		p.leafHashes = make([]fullLeafHashes, full)
+	} else {
+		p.leafHashes = p.leafHashes[:full]
 	}
 }
 

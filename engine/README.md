@@ -14,5 +14,8 @@ Config.WriteOptimizations 默认 AllWriteOptimizations，可按位关闭 Paralle
 ReuseWriteScratch、ParallelAuthentication；0选择参考路径。ValueHashWorkers 默认4，实际工作量较小时串行。
 同步调用期间借用只读输入，所有工作（含失败路径）结束后才返回；随后调用者可复用输入。
 写入scratch由单写者跨组件复用，Close释放。SHA-256及认证编码保持不变。
+完整叶页直接写入页头、槽和父摘要。启用日志重叠与并行认证时，足够大的片内批次
+会在写日志期间预计算独立满叶的父摘要，日志成功后再填记录引用和发布。
+Linux 下使用写入 scratch 的大正文分片通过定点向量写直接借用正文，其他分片沿用分块缓冲。
 
 详细协议和运行方式见 [VLStore 设计方案](../doc/VLStore设计方案.md)。

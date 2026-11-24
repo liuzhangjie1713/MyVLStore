@@ -134,6 +134,9 @@ func (t *Tree) RestorePrepared(prepared *PreparedBatch, refs []RecordRef) error 
 	if len(prepared.records) == 0 || uint64(len(prepared.records)) > t.cfg.MaxRecords-old.state.RecordCount {
 		return ErrCapacity
 	}
+	if len(prepared.leafHashes) != 0 && prepared.leafFirst != firstFullLeaf(old.state.RecordCount) {
+		return errors.New("prepared leaf hashes do not match the active page boundary")
+	}
 	for i, r := range prepared.records {
 		if i > 0 && prepared.records[i-1].Key.Compare(r.Key) >= 0 || i == 0 && old.state.RecordCount > 0 && old.state.MaxKey.Compare(r.Key) >= 0 {
 			return ErrOrder

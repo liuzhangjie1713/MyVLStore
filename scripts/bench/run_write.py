@@ -183,7 +183,8 @@ def main():
     parser.add_argument("--database-root", type=Path, required=True)
     parser.add_argument("--mode", choices=("pilot", "full"), default="full")
     parser.add_argument("--cpus", default="8,10,12,14")
-    parser.add_argument("--sync-writes", action="store_true", help="wait for durable logs on each atomic batch")
+    parser.add_argument("--sync-writes", action=argparse.BooleanOptionalAction, default=True,
+                        help="wait for durable logs on each atomic batch")
     args = parser.parse_args()
     binary = args.binary.resolve()
     output, dbroot = args.output.resolve(), args.database_root.resolve()
@@ -263,15 +264,15 @@ def main():
                     "build", "-dir", str(dbroot / run_id), "-output", str(run_dir / "write.json"),
                     "-profile", config["profile"], "-records", str(config["records"]),
                     "-batch", str(config["batch"]), "-value-size", str(config["value_size"]),
-                    "-seed", str(seed),
+                    "-seed", str(seed), f"-sync-writes={str(args.sync_writes).lower()}",
                 ]
-                if args.sync_writes:
-                    command_args.append("-sync-writes")
                 save(run_dir / "command.json", command_args)
                 process(command_args, run_dir / "build.log", env)
                 result = json.loads((run_dir / "write.json").read_text())
                 if result["status"] != "success":
                     raise RuntimeError(f"failed build: {run_id}")
+                if result["configuration"]["sync_writes"] != args.sync_writes:
+                    raise RuntimeError(f"unexpected durability mode: {run_id}")
                 manifest["current_phase"] = "full_replay_verification"
                 save(output / "manifest.json", manifest)
                 process(prefix + ["verify", "-input", str(run_dir / "write.json"),

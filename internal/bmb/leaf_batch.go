@@ -5,6 +5,8 @@ import (
 	"sync"
 )
 
+const minParallelFullLeaves = 8
+
 // appendPreparedLeaves changes only slots outside every old view's main prefix.
 // A partial old buffer remains private; newly complete leaves are independent
 // zeroed arena pages. No published page or right-spine page is reused.
@@ -35,20 +37,26 @@ func (next *View) appendPreparedLeaves(old *View, prepared *PreparedBatch, h has
 	}
 	full := (len(entries) - pos) / Capacity
 	build := func(first, end int, stats *Stats) {
+		var hashes fullLeafHashes
 		for leaf := first; leaf < end; leaf++ {
 			p := &next.arenas[0][q+uint64(leaf)]
-			initPage(p, 0, uint32(q)+uint32(leaf), h)
 			start := pos + leaf*Capacity
-			for i := 0; i < Capacity; i++ {
-				p.putLeafHashed(i, entries[start+i], slots[start+i], stats)
+			end := start + Capacity
+			leafSlots := slots[start:end]
+			if leaf < len(prepared.leafHashes) {
+				p.putFullLeaf(uint32(q)+uint32(leaf), entries[start:end], leafSlots, &prepared.leafHashes[leaf])
+			} else {
+				h.buildLeafHashes(leafSlots, &hashes)
+				p.putFullLeaf(uint32(q)+uint32(leaf), entries[start:end], leafSlots, &hashes)
 			}
-			p.rehash(^uint32(0), h, stats)
-			stats.NewLeafPages++
 		}
+		stats.SlotHashes += uint64(end-first) * Capacity
+		stats.MicroHashes += uint64(end-first) * (Capacity - 1)
+		stats.NewLeafPages += uint64(end - first)
 	}
 	workers := min(prepared.authWorkers, runtime.GOMAXPROCS(0), full)
 	// A handful of pages is cheaper to build on the caller than to schedule.
-	if full < 8 {
+	if full < minParallelFullLeaves {
 		workers = 1
 	}
 	if workers <= 1 {

@@ -11,10 +11,11 @@ const minHashBytesPerWorker = 32 << 10
 // hashRecords partitions contiguous records by body bytes. Small batches stay
 // on the caller; worker count is bounded by both work and scheduler capacity.
 func hashRecords(rows []Record, entries []Entry, h hashing, limit int) {
-	hashRecordsWithSlots(rows, entries, nil, h, limit)
+	hashRecordsWithSlots(rows, entries, nil, h, limit, 0, nil)
 }
 
-func hashRecordsWithSlots(rows []Record, entries []Entry, slots []Digest, h hashing, limit int) {
+func hashRecordsWithSlots(rows []Record, entries []Entry, slots []Digest, h hashing, limit, leafFirst int, leaves []fullLeafHashes) {
+	leafEnd := leafFirst + len(leaves)*Capacity
 	var total uint64
 	for _, row := range rows {
 		total += uint64(len(row.Value))
@@ -35,6 +36,9 @@ func hashRecordsWithSlots(rows []Record, entries []Entry, slots []Digest, h hash
 				slots[i] = h.slot(entries[i].Key, entries[i].ValueHash)
 			}
 		}
+		for start := max(first, leafFirst); start+Capacity <= min(end, leafEnd); start += Capacity {
+			h.buildLeafHashes(slots[start:start+Capacity], &leaves[(start-leafFirst)/Capacity])
+		}
 	}
 	if workers <= 1 {
 		compute(0, len(rows))
@@ -52,6 +56,16 @@ func hashRecordsWithSlots(rows []Record, entries []Entry, slots []Digest, h hash
 				seen += 64
 			}
 			end++
+		}
+		// Keep every prehashed leaf on one worker, even when body sizes vary.
+		if end > leafFirst && end < leafEnd {
+			boundary := leafFirst + (end-leafFirst+Capacity-1)/Capacity*Capacity
+			for ; end < boundary; end++ {
+				seen += uint64(len(rows[end].Value)) + 64
+			}
+		}
+		if end == first || end == len(rows) {
+			break
 		}
 		wg.Add(1)
 		go func(first, end int) {

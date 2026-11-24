@@ -64,7 +64,8 @@ func TestWritePipelineRootsAndInputLifetime(t *testing.T) {
 
 func TestBorrowedHashWorkFinishesBeforeLogFailureReturns(t *testing.T) {
 	cfg := testConfig(t)
-	cfg.WriteOptimizations = ParallelRecordHash | OverlapLogWrite | ReuseWriteScratch
+	cfg.WriteOptimizations = AllWriteOptimizations
+	cfg.WriteBufferSize = testBufferSize(t, 512)
 	e, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -74,14 +75,19 @@ func TestBorrowedHashWorkFinishesBeforeLogFailureReturns(t *testing.T) {
 	if err := e.activeValues.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rows := []model.Record{{Key: model.KeyFromUint64(1), Value: make([]byte, 4<<20)}}
+	rows := make([]model.Record, 256)
+	for i := range rows {
+		rows[i] = model.Record{Key: model.KeyFromUint64(uint64(i + 1)), Value: make([]byte, 4096)}
+	}
 	if n, err := e.AppendBatch(rows); n != 0 || err == nil {
 		t.Fatal("accepted failed log write", n, err)
 	}
 	// The race detector would report a read/write race if error handling left
 	// the borrowed-input hasher running after returning to its caller.
-	for i := range rows[0].Value {
-		rows[0].Value[i] = byte(i)
+	for _, row := range rows {
+		for i := range row.Value {
+			row.Value[i] = byte(i)
+		}
 	}
 	if e.State() != before {
 		t.Fatal("log failure published a batch")

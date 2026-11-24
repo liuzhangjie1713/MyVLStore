@@ -26,15 +26,26 @@ func TestFragmentScratchPreservesExactEncodingAcrossFiles(t *testing.T) {
 		for batch, count := range []int{1, 100, 7, 1000, 1} {
 			rows := make([]model.Record, count)
 			for i := range rows {
-				rows[i] = model.Record{Key: model.KeyFromUint64(sequence + uint64(i)), Value: bytes.Repeat([]byte{byte(batch + i)}, (batch+1)*193+i%17)}
+				size := (batch+1)*193 + i%17
+				if count == 1000 {
+					size = 4096 + i%17
+					if i%7 == 0 {
+						size = 0
+					}
+				}
+				rows[i] = model.Record{Key: model.KeyFromUint64(sequence + uint64(i)), Value: bytes.Repeat([]byte{byte(batch + i)}, size)}
 			}
 			want, err := a.AppendFragment(sequence, uint64(count), 0, rows)
 			if err != nil {
 				t.Fatal(err)
 			}
+			oldCapacity := cap(scratch.buf)
 			got, err := b.AppendFragmentWithScratch(sequence, uint64(count), 0, rows, &scratch)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if fragmentVectorWrites && count == 1000 && cap(scratch.buf) != oldCapacity {
+				t.Fatal("large fragment grew the buffered-write scratch")
 			}
 			for i := range want {
 				if got[i] != want[i] {

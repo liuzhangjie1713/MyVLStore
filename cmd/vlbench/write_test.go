@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -118,21 +119,37 @@ func TestExistingArtifactsArePreserved(t *testing.T) {
 }
 
 func TestBuildWithDurableBatches(t *testing.T) {
-	dir := t.TempDir()
-	o := options{Directory: filepath.Join(dir, "database"), Output: filepath.Join(dir, "write.json"),
-		Profile: "controlled", Records: 1000, Batch: 100, ValueSize: 0, Seed: 17, SyncWrites: true}
-	result, err := build(o)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.Configuration.SyncWrites || result.Configuration.NoSync || result.AfterStats.BatchFragments != 10 {
-		t.Fatal("incorrect durability metadata", result.Configuration, result.AfterStats.BatchFragments)
-	}
-	if err := writeJSON(o.Output, result); err != nil {
-		t.Fatal(err)
-	}
-	check, err := verify(o.Output)
-	if err != nil || check.VerifiedRecords != 1000 {
-		t.Fatal(check, err)
+	for _, tc := range []struct {
+		name string
+		args []string
+		sync bool
+	}{
+		{name: "default", sync: true},
+		{name: "checkpoint", args: []string{"-sync-writes=false"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			output := filepath.Join(dir, "write.json")
+			args := []string{"build", "-dir", filepath.Join(dir, "database"), "-output", output,
+				"-records", "1000", "-batch", "100", "-value-size", "0"}
+			if err := run(append(args, tc.args...)); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result buildResult
+			if err := json.Unmarshal(data, &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Configuration.SyncWrites != tc.sync || result.Configuration.NoSync || result.AfterStats.BatchFragments != 10 {
+				t.Fatal("incorrect durability metadata", result.Configuration, result.AfterStats.BatchFragments)
+			}
+			check, err := verify(output)
+			if err != nil || check.VerifiedRecords != 1000 {
+				t.Fatal(check, err)
+			}
+		})
 	}
 }

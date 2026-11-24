@@ -37,6 +37,9 @@ func (e *Engine) appendFragment(start, count, first uint64, rows []model.Record)
 	}
 	if authenticate {
 		prepared.EnableAuthentication(e.cfg.ValueHashWorkers)
+		if overlap {
+			prepared.EnableLeafPrehash(e.active.State().RecordCount)
+		}
 	}
 	var done chan struct{}
 	if overlap {

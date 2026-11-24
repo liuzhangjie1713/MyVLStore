@@ -119,6 +119,7 @@ func TestCompactTailCrossesPageInBothWritePaths(t *testing.T) {
 			}
 			prepared.ResetBorrowed(batch, algorithm)
 			prepared.EnableAuthentication(4)
+			prepared.EnableLeafPrehash(uint64(first))
 			prepared.Hash(4)
 			refs, err := values.AppendBatch(batch)
 			if err != nil {

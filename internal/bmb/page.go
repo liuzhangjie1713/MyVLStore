@@ -116,18 +116,49 @@ func (p *Page) putLeaf(i int, e Entry, h hashing, st *Stats) {
 }
 
 func (p *Page) putLeafHashed(i int, e Entry, slot Digest, st *Stats) {
-	off := 64 + i*64
-	copy(p[off:off+16], e.Key[:])
-	copy(p[off+16:off+48], e.ValueHash[:])
-	binary.BigEndian.PutUint64(p[off+48:off+56], e.Ref.Offset)
-	binary.BigEndian.PutUint64(p[off+56:off+64], e.Ref.Size)
-	p.setHash(32+i, slot)
+	p.putLeafSlot(i, e, slot)
 	st.SlotHashes++
 	p.setCount(i + 1)
 	if i == 0 {
 		copy(p[16:32], e.Key[:])
 	}
 }
+
+func (p *Page) putLeafSlot(i int, e Entry, slot Digest) {
+	off := 64 + i*64
+	copy(p[off:off+16], e.Key[:])
+	copy(p[off+16:off+48], e.ValueHash[:])
+	binary.BigEndian.PutUint64(p[off+48:off+56], e.Ref.Offset)
+	binary.BigEndian.PutUint64(p[off+56:off+64], e.Ref.Size)
+	p.setHash(32+i, slot)
+}
+
+// fullLeafHashes holds the 31 interior nodes in page order, starting at root.
+type fullLeafHashes [Capacity - 1]Digest
+
+func (h hashing) buildLeafHashes(slots []Digest, hashes *fullLeafHashes) {
+	for i := 0; i < Capacity/2; i++ {
+		hashes[Capacity/2+i-1] = h.pair(slots[2*i], slots[2*i+1])
+	}
+	for node := Capacity/2 - 1; node > 0; node-- {
+		hashes[node-1] = h.pair(hashes[2*node-1], hashes[2*node])
+	}
+}
+
+// putFullLeaf initializes a fresh arena page whose slots are all occupied.
+func (p *Page) putFullLeaf(id uint32, entries []Entry, slots []Digest, hashes *fullLeafHashes) {
+	p[0] = 1
+	p.setCount(Capacity)
+	binary.BigEndian.PutUint32(p[4:8], id)
+	copy(p[16:32], entries[0].Key[:])
+	for i := range entries {
+		p.putLeafSlot(i, entries[i], slots[i])
+	}
+	for i := range hashes {
+		p.setHash(i+1, hashes[i])
+	}
+}
+
 func (p *Page) putChild(i int, child *Page, count uint64, h hashing, st *Stats) {
 	k, d := child.key(child.count()-1), child.hash(1)
 	off := 64 + i*64

@@ -110,7 +110,8 @@ def main():
     parser.add_argument("--pilot", action="store_true")
     parser.add_argument("--tail-workload", action="store_true", help="compare frequent publication and complete-leaf writes")
     parser.add_argument("--compact-tail", action="store_true", help="build the after group with BMB v3")
-    parser.add_argument("--sync-writes", action="store_true")
+    parser.add_argument("--sync-writes", action=argparse.BooleanOptionalAction, default=True,
+                        help="wait for durable logs on each atomic batch")
     args = parser.parse_args()
     output, database = args.output.resolve(), args.database_root.resolve()
     if output.exists() or database.exists():
@@ -171,9 +172,8 @@ def main():
                 build = ["taskset", "-c", args.cpus, str(binaries[variant]), "build", "-profile", "controlled",
                          "-records", str(n), "-batch", str(batch), "-value-size", str(value), "-seed", str(seed),
                          "-value-hash-workers", "4", "-write-optimizations", flags[variant],
-                         "-dir", str(db), "-output", str(run / "write.json")]
-                if args.sync_writes:
-                    build.append("-sync-writes")
+                         "-dir", str(db), "-output", str(run / "write.json"),
+                         f"-sync-writes={str(args.sync_writes).lower()}"]
                 if versions[variant] == 3:
                     build += ["-bmb-version", "3"]
                 verifier = binaries["after"] if args.compact_tail else binaries[variant]

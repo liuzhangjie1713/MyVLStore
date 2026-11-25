@@ -26,6 +26,7 @@ type ValueFile struct {
 	mu        sync.Mutex
 	file      *os.File
 	offset    uint64
+	syncedEnd uint64 // zero until confirmed by Sync or after a truncation
 	size      atomic.Uint64
 	appendErr error // a failed rollback prevents subsequent appends
 	framed    bool
@@ -98,8 +99,14 @@ func CreateBatchValueFile(path string) (*ValueFile, error) {
 }
 
 func (s *ValueFile) Framed() bool { return s.framed }
-func (s *ValueFile) Close() error { return s.file.Close() }
 func (s *ValueFile) Size() uint64 { return s.size.Load() }
+
+func (s *ValueFile) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncedEnd = 0
+	return s.file.Close()
+}
 
 // AppendBatch uses bounded sequential writes. A failed write rolls back to the
 // previous published end; no partial batch becomes available to the index.
@@ -151,6 +158,7 @@ func (s *ValueFile) AppendBatch(rows []model.Record) ([]model.RecordRef, error) 
 		return nil
 	}
 	rollback := func(err error) ([]model.RecordRef, error) {
+		s.syncedEnd = 0
 		if truncateErr := s.file.Truncate(int64(s.offset)); truncateErr != nil {
 			s.appendErr = errors.Join(err, truncateErr)
 			return nil, s.appendErr
@@ -175,14 +183,21 @@ func (s *ValueFile) AppendBatch(rows []model.Record) ([]model.RecordRef, error) 
 	return refs, nil
 }
 
-// Sync confirms file data only; publication also syncs directory entries.
+// Sync confirms writes through this handle. Callers sync directory entries separately.
 func (s *ValueFile) Sync() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.appendErr != nil {
 		return s.appendErr
 	}
-	return s.file.Sync()
+	if s.syncedEnd != 0 && s.syncedEnd == s.offset {
+		return nil
+	}
+	if err := s.file.Sync(); err != nil {
+		return err
+	}
+	s.syncedEnd = s.offset
+	return nil
 }
 
 type ValueIOStats struct{ ReadCalls, ReadBytes uint64 }

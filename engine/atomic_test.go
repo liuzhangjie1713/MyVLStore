@@ -135,6 +135,10 @@ func TestSyncFailureDoesNotPublishAndOutcomeMayBeWholeBatch(t *testing.T) {
 		return realFlush(ctx, path, v, values, opts)
 	}
 	rows := indexRows(114)
+	// The final fragment is large enough to sync while authentication runs.
+	for i := range rows {
+		rows[i].Value = make([]byte, 4096)
+	}
 	before := e.State()
 	if n, err := e.AppendBatchWithOptions(rows, WriteOptions{Sync: true}); n != 0 || err == nil {
 		t.Fatal("acknowledged failed sync", n, err)

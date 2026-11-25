@@ -79,7 +79,7 @@ func TestBorrowedHashWorkFinishesBeforeLogFailureReturns(t *testing.T) {
 	for i := range rows {
 		rows[i] = model.Record{Key: model.KeyFromUint64(uint64(i + 1)), Value: make([]byte, 4096)}
 	}
-	if n, err := e.AppendBatch(rows); n != 0 || err == nil {
+	if n, err := e.AppendBatchWithOptions(rows, WriteOptions{Sync: true}); n != 0 || err == nil {
 		t.Fatal("accepted failed log write", n, err)
 	}
 	// The race detector would report a read/write race if error handling left

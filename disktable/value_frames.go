@@ -109,6 +109,7 @@ func (s *ValueFile) appendFragment(start, count, first uint64, rows []model.Reco
 		err = s.writeBufferedFragment(header[:], headers, rows, refs, buf)
 	}
 	if err != nil {
+		s.syncedEnd = 0
 		if truncateErr := s.file.Truncate(int64(s.offset)); truncateErr != nil {
 			s.appendErr = errors.Join(err, truncateErr)
 		}
@@ -245,6 +246,7 @@ func (s *ValueFile) Truncate(end uint64) error {
 	if end < ValueFileHeaderBytes || end > s.offset {
 		return model.ErrRecord
 	}
+	s.syncedEnd = 0
 	if err := s.file.Truncate(int64(end)); err != nil {
 		return err
 	}

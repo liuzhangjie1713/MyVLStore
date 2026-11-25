@@ -1,15 +1,17 @@
 package engine
 
 import (
+	"errors"
+
 	"VLStore/internal/bmb"
 	"VLStore/model"
 )
 
 const minOverlapBodyBytes = 64 << 10
 
-// appendFragment runs under e.mu. All hash work finishes even on log failure,
-// before returning or releasing any borrowed input or reusable metadata.
-func (e *Engine) appendFragment(start, count, first uint64, rows []model.Record) error {
+// appendFragment runs under e.mu. The caller waits for the fragment's hash and
+// sync work before rotating the component or releasing the borrowed input.
+func (e *Engine) appendFragment(start, count, first uint64, rows []model.Record, syncLast bool) error {
 	var bodyBytes uint64
 	for _, row := range rows {
 		bodyBytes += uint64(len(row.Value))
@@ -56,6 +58,16 @@ func (e *Engine) appendFragment(start, count, first uint64, rows []model.Record)
 	} else {
 		refs, err = e.activeValues.AppendFragment(start, count, first, prepared.Records())
 	}
+	var syncDone chan error
+	if err == nil && overlap && syncLast {
+		// Only this file can sync ahead of publication here. The engine still
+		// checks the preceding logs and directory in syncLogs after rotation.
+		values := e.activeValues
+		syncDone = make(chan error, 1)
+		go func() {
+			syncDone <- values.Sync()
+		}()
+	}
 	if overlap {
 		<-done
 	}
@@ -67,5 +79,11 @@ func (e *Engine) appendFragment(start, count, first uint64, rows []model.Record)
 	}
 	e.batchFragments.Add(1)
 	e.dirtyLogs[e.activeValues] = true
-	return e.active.RestorePrepared(prepared, refs)
+	err = e.active.RestorePrepared(prepared, refs)
+	if syncDone != nil {
+		if syncErr := <-syncDone; syncErr != nil {
+			return errors.Join(err, syncErr)
+		}
+	}
+	return err
 }

@@ -95,7 +95,7 @@ func (e *Engine) AppendBatchWithOptions(rows []model.Record, opts WriteOptions) 
 			}
 		}
 		mutated = true
-		appendErr := e.appendFragment(start, uint64(len(rows)), uint64(written), rows[written:end])
+		appendErr := e.appendFragment(start, uint64(len(rows)), uint64(written), rows[written:end], opts.Sync && end == len(rows))
 		if appendErr != nil {
 			if nextValues != nil {
 				delete(e.dirtyLogs, nextValues)

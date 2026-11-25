@@ -56,11 +56,12 @@ func (e *wireEncoder) globalState(s engine.State) {
 	e.localState(s.ActiveState)
 	e.raw(s.Root[:])
 }
-func (e *wireEncoder) descriptor(d *engine.Descriptor) {
+func (e *wireEncoder) frozenBoundary(d *engine.FrozenBoundary) {
 	e.flag(d != nil)
 	if d != nil {
-		data := d.Encode()
-		e.raw(data[:])
+		e.raw(d.MinKey[:])
+		e.raw(d.MaxKey[:])
+		e.raw(d.Root[:])
 	}
 }
 func (e *wireEncoder) header(h *model.RecordHeader) {
@@ -96,12 +97,17 @@ func (e *wireEncoder) proof(p engine.RangeProof) {
 	if f := p.Frozen; f != nil {
 		e.u64(f.First)
 		e.u64(f.End)
-		e.descriptor(f.Before)
-		e.descriptor(f.After)
+		e.frozenBoundary(f.Before)
+		e.frozenBoundary(f.After)
 		e.u32(uint32(len(f.Parts)))
 		for _, part := range f.Parts {
-			e.localState(part.State)
-			e.witness(part.Result)
+			e.raw(part.MainRoot[:])
+			e.flag(part.Partial != nil)
+			if partial := part.Partial; partial != nil {
+				e.raw(partial.MinKey[:])
+				e.raw(partial.MaxKey[:])
+				e.witness(partial.Result)
+			}
 		}
 		e.blob([]byte(f.Index.Kind))
 		e.u8(f.Index.Version)
@@ -208,12 +214,11 @@ func (d *wireDecoder) globalState() engine.State {
 		MinKey: d.key(), FrozenMaxKey: d.key(), MaxKey: d.key(), FrozenRoot: d.digest(),
 		ActiveState: d.localState(), Root: d.digest()}
 }
-func (d *wireDecoder) descriptor() *engine.Descriptor {
+func (d *wireDecoder) frozenBoundary() *engine.FrozenBoundary {
 	if !d.flag() {
 		return nil
 	}
-	return &engine.Descriptor{Index: d.u64(), ComponentID: d.u64(), StartSeq: d.u64(),
-		RecordCount: d.u64(), MinKey: d.key(), MaxKey: d.key(), Root: d.digest()}
+	return &engine.FrozenBoundary{MinKey: d.key(), MaxKey: d.key(), Root: d.digest()}
 }
 func (d *wireDecoder) header() *model.RecordHeader {
 	if !d.flag() {
@@ -242,12 +247,20 @@ func (d *wireDecoder) witness() engine.ResultWitness {
 }
 func (d *wireDecoder) proof() engine.RangeProof {
 	p := engine.RangeProof{Version: d.u8()}
+	if p.Version != engine.RangeProofVersion && p.Version != engine.PointHitProofVersion {
+		d.err = errWire
+		return p
+	}
 	if d.flag() {
-		f := &engine.FrozenRangeProof{First: d.u64(), End: d.u64(), Before: d.descriptor(), After: d.descriptor()}
-		n := d.count(187)
+		f := &engine.FrozenRangeProof{First: d.u64(), End: d.u64(), Before: d.frozenBoundary(), After: d.frozenBoundary()}
+		n := d.count(33)
 		f.Parts = make([]engine.FrozenPart, n)
 		for i := range f.Parts {
-			f.Parts[i] = engine.FrozenPart{State: d.localState(), Result: d.witness()}
+			part := &f.Parts[i]
+			part.MainRoot = d.digest()
+			if d.flag() {
+				part.Partial = &engine.PartialFrozenPart{MinKey: d.key(), MaxKey: d.key(), Result: d.witness()}
+			}
 		}
 		f.Index = index.Proof{Kind: string(d.blob()), Version: d.u8(), Data: d.blob()}
 		p.Frozen = f

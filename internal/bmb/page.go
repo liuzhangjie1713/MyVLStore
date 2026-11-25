@@ -136,9 +136,13 @@ func (p *Page) putLeafSlot(i int, e Entry, slot Digest) {
 // fullLeafHashes holds the 31 interior nodes in page order, starting at root.
 type fullLeafHashes [Capacity - 1]Digest
 
-func (h hashing) buildLeafHashes(slots []Digest, hashes *fullLeafHashes) {
-	for i := 0; i < Capacity/2; i++ {
-		hashes[Capacity/2+i-1] = h.pair(slots[2*i], slots[2*i+1])
+func (h hashing) buildLeafHashes(slots []Digest, hashes *fullLeafHashes, batchSHA256 bool) {
+	if batchSHA256 {
+		sha256LeafPairs(hashes[Capacity/2-1:], slots)
+	} else {
+		for i := 0; i < Capacity/2; i++ {
+			hashes[Capacity/2+i-1] = h.pair(slots[2*i], slots[2*i+1])
+		}
 	}
 	for node := Capacity/2 - 1; node > 0; node-- {
 		hashes[node-1] = h.pair(hashes[2*node-1], hashes[2*node])

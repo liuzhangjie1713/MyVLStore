@@ -104,6 +104,24 @@ func TestRangeCodecCompleteRowsAndProofs(t *testing.T) {
 			}
 		}
 	}
+	// Cover two middle components exactly, with neighbors on both sides.
+	rows, p, err := e.Snapshot().ProveRange(key(96), key(3*96-1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Frozen == nil || len(p.Frozen.Parts) != 2 || p.Frozen.Before == nil || p.Frozen.After == nil {
+		t.Fatal("expected two full components and two boundary descriptors")
+	}
+	_, pb, _, err := encodeRange(state, rows, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Version and section flags, positions and neighbor flags, part count,
+	// index framing, plus two 64-byte boundaries and two 33-byte full parts.
+	want := 3 + 18 + 4 + 8 + 2*64 + 2*33 + p.Frozen.Index.PayloadBytes()
+	if pb != want || p.PayloadBytes() != pb-12 {
+		t.Fatalf("proof encoded %d bytes, want %d", pb, want)
+	}
 }
 
 func TestRangeDomainsAndBoundaryCounts(t *testing.T) {

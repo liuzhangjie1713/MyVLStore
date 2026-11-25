@@ -27,15 +27,16 @@ type ValueStore = bmb.ValueStore
 type MemoryValues = bmb.MemoryValues
 
 const (
-	Kind               = bmb.Kind
-	ProtocolVersion    = bmb.ProtocolVersion
-	CompactTailVersion = bmb.CompactTailVersion
-	PageBytes          = bmb.PageBytes
-	Capacity           = bmb.Capacity
-	MaxHeight          = bmb.MaxHeight
-	MaxRecords         = bmb.MaxRecords
-	SHA256             = bmb.SHA256
-	BLAKE3             = bmb.BLAKE3
+	Kind                       = bmb.Kind
+	ProtocolVersion            = bmb.ProtocolVersion
+	CompactTailVersion         = bmb.CompactTailVersion
+	PointInclusionProofVersion = bmb.PointInclusionProofVersion
+	PageBytes                  = bmb.PageBytes
+	Capacity                   = bmb.Capacity
+	MaxHeight                  = bmb.MaxHeight
+	MaxRecords                 = bmb.MaxRecords
+	SHA256                     = bmb.SHA256
+	BLAKE3                     = bmb.BLAKE3
 )
 
 func New(componentID, startSeq uint64, cfg Config, values ValueStore) (*Tree, error) {

@@ -14,14 +14,16 @@ func hashRecords(rows []Record, entries []Entry, h hashing, limit int) {
 	hashRecordsWithSlots(rows, entries, nil, h, limit, 0, nil)
 }
 
-func hashRecordsWithSlots(rows []Record, entries []Entry, slots []Digest, h hashing, limit, leafFirst int, leaves []fullLeafHashes) {
+func hashRecordsWithSlots(rows []Record, entries []Entry, slots []Digest, h hashing, limit, leafFirst int, leaves []fullLeafHashes) bool {
 	leafEnd := leafFirst + len(leaves)*Capacity
 	var total uint64
 	for _, row := range rows {
 		total += uint64(len(row.Value))
-		if len(slots) != 0 {
-			total += 64
-		}
+	}
+	batchSHA256 := len(slots) != 0 && batchSHA256Eligible(h.algorithm, len(rows)) &&
+		total <= uint64(len(rows))*maxBatchSHA256BodyBytes
+	if len(slots) != 0 {
+		total += uint64(len(rows)) * 64
 	}
 	workers := min(limit, runtime.GOMAXPROCS(0), len(rows))
 	if total < minParallelHashBytes {
@@ -30,19 +32,31 @@ func hashRecordsWithSlots(rows []Record, entries []Entry, slots []Digest, h hash
 		workers = max(1, min(workers, int(total/minHashBytesPerWorker)))
 	}
 	compute := func(first, end int) {
-		for i := first; i < end; i++ {
+		i := first
+		if batchSHA256 {
+			var headers [sha256Lanes]RecordHeader
+			for ; i+sha256Lanes <= end; i += sha256Lanes {
+				for j, row := range rows[i : i+sha256Lanes] {
+					d := h.sum(row.Value)
+					entries[i+j].ValueHash = d
+					headers[j] = RecordHeader{Key: row.Key, ValueHash: d}
+				}
+				sha256SlotHashes(slots[i:i+sha256Lanes], headers[:])
+			}
+		}
+		for ; i < end; i++ {
 			entries[i].ValueHash = h.sum(rows[i].Value)
 			if len(slots) != 0 {
 				slots[i] = h.slot(entries[i].Key, entries[i].ValueHash)
 			}
 		}
 		for start := max(first, leafFirst); start+Capacity <= min(end, leafEnd); start += Capacity {
-			h.buildLeafHashes(slots[start:start+Capacity], &leaves[(start-leafFirst)/Capacity])
+			h.buildLeafHashes(slots[start:start+Capacity], &leaves[(start-leafFirst)/Capacity], batchSHA256)
 		}
 	}
 	if workers <= 1 {
 		compute(0, len(rows))
-		return
+		return batchSHA256
 	}
 	var wg sync.WaitGroup
 	first := 0
@@ -76,4 +90,5 @@ func hashRecordsWithSlots(rows []Record, entries []Entry, slots []Digest, h hash
 	}
 	compute(first, len(rows))
 	wg.Wait()
+	return batchSHA256
 }

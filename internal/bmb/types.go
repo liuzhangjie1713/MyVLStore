@@ -157,3 +157,17 @@ func badProof(reason string) error { return fmt.Errorf("%w: %s", ErrProof, reaso
 
 // ValidateState authenticates a checkpoint without accessing pages or values.
 func ValidateState(root Digest, state State) error { return checkStateRoot(root, state) }
+
+// FrozenState reconstructs the committed state of a full component from this
+// state's validated configuration. Its returned root still needs an anchor.
+func (s State) FrozenState(componentID, startSeq uint64, minKey, maxKey Key, mainRoot Digest) State {
+	h := hashing{s.Algorithm}
+	frozen := State{
+		Version: s.Version, Algorithm: s.Algorithm, MaxRecords: s.MaxRecords,
+		ComponentID: componentID, StartSeq: startSeq, RecordCount: s.MaxRecords,
+		MinKey: minKey, MainMaxKey: maxKey, MaxKey: maxKey,
+		MainRoot: mainRoot, BufferRoot: h.empty()[5],
+	}
+	frozen.Root = h.component(frozen)
+	return frozen
+}

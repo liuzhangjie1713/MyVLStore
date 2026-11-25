@@ -82,11 +82,11 @@ point复用受信write.json所记录的数据集、根和资源配置，仅只�
 
     python3 scripts/bench/run_point.py --binary artifacts/bin/vlbench-point --write-results artifacts/write-ssd-20261102 --output artifacts/point-ssd-20261102 --cpus 8,10,12,14
 
-VLPQ响应v1使用大端整数，包含长度、版本、found、307B全局State、完整记录和完整engine.RangeProof。
-证明里的组件State、邻居、可选局部证明、数组长度、Index.Kind/Version/Data均真实编码往返。
+VLPQ外层响应v1使用大端整数，包含长度、版本、found、307B全局State、完整记录和带版本的engine.RangeProof。
+当前命中使用全局证明v4与单条包含路径，缺键使用全局范围证明v3。冻结组件和目录邻居使用紧凑表示，验证端重建原状态和描述符。
 客户验证使用预先保留的根，不能用响应自己的根代替。codec仅是实验适配，不改变承诺或持久文件格式。
 Point响应总字节=321+实际proof字节+实际记录字节，存在记录时记录编码为20+V。
-缺键不携带记录；完整覆盖的nil局部proof保留其语义。
+缺键不携带记录。
 
 测量分别记录查询与生成、编码、解码、完整验证和直接整体墙钟。
 所有请求进入log2直方图，每个2倍区间划分256桶，分位数取桶上界，误差不超过0.390625%。
@@ -115,10 +115,10 @@ cross跨一个冻结/冻结边界；aligned和offset要求rows是K的倍数，�
 latest反复查询固定最新窗口。empty_inside/empty_gap/empty_outside要求rows=0，
 查询合法lo=hi缺失键，分别处于组件内、组件间、全局范围外。
 
-VLRQ v1使用大端整数，包含307B全局State、u64记录数、每条16B键/u32长度/实际正文及完整RangeProof。
+VLRQ外层响应v1使用大端整数，包含307B全局State、u64记录数、每条16B键/u32长度/实际正文及全局范围证明v3。
 ResultBytes=8+rows*(20+V)，ResponseBytes=321+ProofBytes+ResultBytes。
-nil局部proof保留完整覆盖语义；客户端仍完整哈希和验证所有返回正文。
-codec是实验响应格式，不改变持久化文件或认证协议。
+整覆盖冻结组件在证明中只有32B主树根和一个标记；客户端仍完整哈希和验证所有返回正文。
+新解码器要求当前证明版本，历史响应应使用生成它的实验二进制。持久化文件和根承诺沿用原格式。
 
 正式矩阵：窗口200–12800条、四个全局规模、同组件/跨边界、1/2/4/8K整覆盖/半组件偏移、
 五个正文大小、默认配置参考、最新1600条及三类空结果。重合点去重后30配置×3=90个独立进程（用户在15次完成后调整次数，保留已完成结果）。

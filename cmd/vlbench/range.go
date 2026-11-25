@@ -179,7 +179,7 @@ func executeRange(e *engine.Engine, trusted model.Digest, q rangeRequest, valueS
 	if p.Frozen != nil {
 		m.Components = uint64(len(p.Frozen.Parts))
 		for _, part := range p.Frozen.Parts {
-			if part.Result.Proof == nil {
+			if part.Partial == nil {
 				m.Full++
 			}
 		}

@@ -6,20 +6,33 @@ import (
 )
 
 type rangeVerifier struct {
-	h          hashing
-	empty      [6]Digest
-	proof      RangeProof
-	hashPos    int
-	keyPos     int
-	start, end uint64
-	headers    []RecordHeader
-	firstLeaf  uint64
-	leafRoots  []Digest
+	h           hashing
+	empty       [6]Digest
+	proof       RangeProof
+	hashPos     int
+	keyPos      int
+	start, end  uint64
+	headers     []RecordHeader
+	firstLeaf   uint64
+	leafRoots   []Digest
+	batchSHA256 bool
 }
 
 // fullLeafRoot folds all 32 occupied slots in the same order as the proof tree.
 func fullLeafRoot(h hashing, slots *[Capacity]Digest) Digest {
 	for width := Capacity; width > 1; width /= 2 {
+		for i := 0; i < width/2; i++ {
+			slots[i] = h.pair(slots[2*i], slots[2*i+1])
+		}
+	}
+	return slots[0]
+}
+
+func batchSHA256LeafRoot(h hashing, headers []RecordHeader) Digest {
+	var slots [Capacity]Digest
+	sha256SlotHashes(slots[:], headers)
+	sha256LeafPairs(slots[:Capacity/2], slots[:])
+	for width := Capacity / 2; width > 1; width /= 2 {
 		for i := 0; i < width/2; i++ {
 			slots[i] = h.pair(slots[2*i], slots[2*i+1])
 		}
@@ -78,6 +91,18 @@ func (r *rangeVerifier) prepareLeafRoots(rows []Record, first uint64, workers in
 			roots[leaf] = fullLeafRoot(h, &slots)
 		}
 	}
+	if r.batchSHA256 {
+		compute = func(from, to int) {
+			var headers [Capacity]RecordHeader
+			for leaf := from; leaf < to; leaf++ {
+				base := head + leaf*Capacity
+				for i, row := range rows[base : base+Capacity] {
+					headers[i] = RecordHeader{Key: row.Key, ValueHash: h.sum(row.Value)}
+				}
+				roots[leaf] = batchSHA256LeafRoot(h, headers[:])
+			}
+		}
+	}
 	var wg sync.WaitGroup
 	for worker := 1; worker < workers; worker++ {
 		wg.Add(1)
@@ -133,6 +158,10 @@ func (r *rangeVerifier) node(level int, base, count uint64) (Digest, error) {
 	valid := int(pageCount(count, width))
 	first := int((max64(r.start, base) - base) / width)
 	last := int(pageCount(min64(r.end, base+count)-base, width))
+	if level == 0 && first == 0 && last == Capacity && r.batchSHA256 {
+		start := base - r.start
+		return batchSHA256LeafRoot(r.h, r.headers[start:start+Capacity]), nil
+	}
 	var slots [Capacity]Digest
 	for i := first; i < last; i++ {
 		if level == 0 {
@@ -189,14 +218,21 @@ func (r *rangeVerifier) node(level int, base, count uint64) (Digest, error) {
 // query, returned values and proof without server pages or the ValueStore.
 // trustedRoot must come from the caller's accepted checkpoint or external anchor.
 func VerifyRange(trustedRoot Digest, state State, lo, hi Key, rows []Record, proof RangeProof) error {
+	if proof.Version != state.RangeProofVersion() {
+		return ErrProof
+	}
+	return verifyInterval(trustedRoot, state, lo, hi, rows, proof, true)
+}
+
+func verifyInterval(trustedRoot Digest, state State, lo, hi Key, rows []Record, proof RangeProof, requireNeighbors bool) error {
 	if err := checkStateRoot(trustedRoot, state); err != nil {
 		return err
 	}
-	if lo.Compare(hi) > 0 || proof.Version != state.RangeProofVersion() || proof.Start > state.RecordCount || uint64(len(rows)) > state.RecordCount-proof.Start {
+	if lo.Compare(hi) > 0 || proof.Start > state.RecordCount || uint64(len(rows)) > state.RecordCount-proof.Start {
 		return ErrProof
 	}
 	a, b := proof.Start, proof.Start+uint64(len(rows))
-	if (a > 0) != (proof.Before != nil) || (b < state.RecordCount) != (proof.After != nil) {
+	if requireNeighbors && ((a > 0) != (proof.Before != nil) || (b < state.RecordCount) != (proof.After != nil)) {
 		return badProof("missing or extraneous boundary")
 	}
 	h := hashing{state.Algorithm}
@@ -246,7 +282,8 @@ func VerifyRange(trustedRoot Digest, state State, lo, hi Key, rows []Record, pro
 			return badProof("checkpoint boundary mismatch")
 		}
 	}
-	r := rangeVerifier{h: h, empty: h.empty(), proof: proof, start: start, end: end, headers: headers}
+	r := rangeVerifier{h: h, empty: h.empty(), proof: proof, start: start, end: end, headers: headers,
+		batchSHA256: batchSHA256ForRows(state.Algorithm, rows)}
 	if extraWorkers > 0 {
 		r.prepareLeafRoots(rows, a, extraWorkers+1)
 	}
@@ -282,6 +319,12 @@ func VerifyRange(trustedRoot Digest, state State, lo, hi Key, rows []Record, pro
 
 // VerifyGet verifies a point result against an independently trusted root.
 func VerifyGet(trustedRoot Digest, state State, key Key, row Record, found bool, proof RangeProof) error {
+	if proof.Version == PointInclusionProofVersion {
+		if !found || row.Key != key || proof.Before != nil || proof.After != nil {
+			return badProof("invalid point inclusion")
+		}
+		return verifyInterval(trustedRoot, state, key, key, []Record{row}, proof, false)
+	}
 	var rows []Record
 	if found {
 		rows = []Record{row}

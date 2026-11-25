@@ -12,6 +12,7 @@ type PreparedBatch struct {
 	authWorkers int
 	leafFirst   int
 	leafHashes  []fullLeafHashes
+	batchSHA256 bool
 }
 
 func NewPreparedBatch(rows []Record, algorithm Algorithm) *PreparedBatch {
@@ -28,7 +29,7 @@ func NewPreparedBatch(rows []Record, algorithm Algorithm) *PreparedBatch {
 func (p *PreparedBatch) Records() []Record { return p.records }
 
 func (p *PreparedBatch) Hash(workers int) {
-	hashRecordsWithSlots(p.records, p.entries, p.slots, hashing{p.algorithm}, workers, p.leafFirst, p.leafHashes)
+	p.batchSHA256 = hashRecordsWithSlots(p.records, p.entries, p.slots, hashing{p.algorithm}, workers, p.leafFirst, p.leafHashes)
 	p.hashed = true
 }
 
@@ -36,7 +37,7 @@ func (p *PreparedBatch) Hash(workers int) {
 // Hash, log writes and RestorePrepared all finish. No body is retained by Views.
 func (p *PreparedBatch) ResetBorrowed(rows []Record, algorithm Algorithm) {
 	p.records, p.algorithm, p.hashed = rows, algorithm, false
-	p.authWorkers = 0
+	p.authWorkers, p.batchSHA256 = 0, false
 	p.slots = p.slots[:0]
 	p.leafFirst, p.leafHashes = 0, p.leafHashes[:0]
 	if cap(p.entries) < len(rows) {
@@ -52,7 +53,7 @@ func (p *PreparedBatch) ResetBorrowed(rows []Record, algorithm Algorithm) {
 // Release drops caller references and bounds cached metadata to 1MiB.
 func (p *PreparedBatch) Release() {
 	p.records, p.hashed = nil, false
-	p.authWorkers = 0
+	p.authWorkers, p.batchSHA256 = 0, false
 	p.leafFirst, p.leafHashes = 0, p.leafHashes[:0]
 	if cap(p.slots) > (1<<20)/32 {
 		p.slots = nil

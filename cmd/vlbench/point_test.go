@@ -66,6 +66,13 @@ func TestPointCodecAuthenticatesRoundTrips(t *testing.T) {
 				if err = (engine.Verifier{}).VerifyGet(state.Root, r.State, q, r.Row, r.Found, r.Proof); err != nil {
 					t.Fatal(err)
 				}
+				if found {
+					if r.Proof.Version != engine.PointHitProofVersion || r.Proof.Frozen != nil && (r.Proof.Frozen.Before != nil || r.Proof.Frozen.After != nil) {
+						t.Fatal("hit did not use single-component inclusion")
+					}
+				} else if r.Proof.Version != engine.RangeProofVersion {
+					t.Fatal("miss did not use a range proof")
+				}
 				for stop := 0; stop < len(frame); stop++ {
 					if _, err = decodePoint(frame[:stop]); err == nil {
 						t.Fatal("accepted truncated response", stop)

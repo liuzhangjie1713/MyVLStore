@@ -82,6 +82,9 @@ type pageKey struct {
 	level int
 	id    uint32
 }
+
+type pagePath [MaxHeight]*Page
+
 type readSession struct {
 	r     *Reader
 	cache map[pageKey]*Page
@@ -113,7 +116,7 @@ func (q *readSession) entryAt(pos uint64) (Entry, error) {
 	}
 	return p.entry(int(pos % Capacity)), nil
 }
-func (q *readSession) lowerBound(key Key, strict bool) (uint64, error) {
+func (q *readSession) lowerBound(key Key, strict bool, path *pagePath) (uint64, error) {
 	match := func(k Key) bool { c := k.Compare(key); return c > 0 || c == 0 && !strict }
 	n := q.r.state.RecordCount
 	leaves := n / Capacity
@@ -123,6 +126,9 @@ func (q *readSession) lowerBound(key Key, strict bool) (uint64, error) {
 			p, err := q.page(level, id)
 			if err != nil {
 				return 0, err
+			}
+			if path != nil {
+				path[level] = p
 			}
 			i := sort.Search(p.count(), func(i int) bool { return match(p.key(i)) })
 			if i == p.count() {
@@ -135,6 +141,9 @@ func (q *readSession) lowerBound(key Key, strict bool) (uint64, error) {
 		if err != nil {
 			return 0, err
 		}
+		if path != nil {
+			path[0] = p
+		}
 		return uint64(id)*Capacity + uint64(sort.Search(p.count(), func(i int) bool { return match(p.key(i)) })), nil
 	}
 	if q.r.buffer == nil {
@@ -142,15 +151,15 @@ func (q *readSession) lowerBound(key Key, strict bool) (uint64, error) {
 	}
 	return leaves*Capacity + uint64(sort.Search(q.r.buffer.count(), func(i int) bool { return match(q.r.buffer.key(i)) })), nil
 }
-func (q *readSession) bounds(lo, hi Key) (uint64, uint64, error) {
+func (q *readSession) bounds(lo, hi Key, lowerPath, upperPath *pagePath) (uint64, uint64, error) {
 	if lo.Compare(hi) > 0 {
 		return 0, 0, ErrInvalidRange
 	}
-	a, err := q.lowerBound(lo, false)
+	a, err := q.lowerBound(lo, false, lowerPath)
 	if err != nil {
 		return 0, 0, err
 	}
-	b, err := q.lowerBound(hi, true)
+	b, err := q.lowerBound(hi, true, upperPath)
 	if err == nil && (b < a || b > q.r.state.RecordCount) {
 		err = errors.New("invalid range positions")
 	}
@@ -199,7 +208,7 @@ func (q *readSession) entries(a, b uint64) ([]Entry, error) {
 }
 func (r *Reader) Get(key Key) (Record, bool, error) {
 	q := r.session()
-	pos, err := q.lowerBound(key, false)
+	pos, err := q.lowerBound(key, false, nil)
 	if err != nil {
 		return Record{}, false, err
 	}
@@ -213,15 +222,20 @@ func (r *Reader) Get(key Key) (Record, bool, error) {
 	if e.Key != key {
 		return Record{}, false, nil
 	}
+	row, err := r.readRecord(e)
+	return row, err == nil, err
+}
+
+func (r *Reader) readRecord(e Entry) (Record, error) {
 	row, err := r.values.Read(e.Ref)
 	if err == nil {
 		err = checkRecord(e, row)
 	}
-	return row, err == nil, err
+	return row, err
 }
 func (r *Reader) RangeRefs(lo, hi Key) ([]Entry, error) {
 	q := r.session()
-	a, b, err := q.bounds(lo, hi)
+	a, b, err := q.bounds(lo, hi, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +243,7 @@ func (r *Reader) RangeRefs(lo, hi Key) ([]Entry, error) {
 }
 func (r *Reader) Range(lo, hi Key) ([]Record, error) {
 	q := r.session()
-	a, b, err := q.bounds(lo, hi)
+	a, b, err := q.bounds(lo, hi, nil, nil)
 	if err != nil {
 		return nil, err
 	}

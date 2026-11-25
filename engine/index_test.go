@@ -232,7 +232,7 @@ func TestDesignExampleAndFastPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 133 || p.Frozen.First != 1 || p.Frozen.End != 4 || len(p.Frozen.Index.Data) != 32 || p.Frozen.Parts[1].Result.Proof != nil || p.Active != nil {
+	if len(got) != 133 || p.Frozen.First != 1 || p.Frozen.End != 4 || len(p.Frozen.Index.Data) != 32 || p.Frozen.Parts[1].Partial != nil || p.Active != nil {
 		t.Fatal("unexpected canonical example", len(got), p)
 	}
 	if err := (Verifier{}).VerifyRange(s.state.Root, s.State(), lo, hi, got, p); err != nil {
@@ -258,7 +258,7 @@ func TestEmptyResultInsideComponentNeedsLocalProof(t *testing.T) {
 	s2 := e2.Snapshot()
 	key := model.NewKey(0, 1)
 	result, p, err := s2.ProveRange(key, key)
-	if err != nil || len(result) != 0 || p.Frozen == nil || len(p.Frozen.Parts) != 1 || p.Frozen.Parts[0].Result.Proof == nil {
+	if err != nil || len(result) != 0 || p.Frozen == nil || len(p.Frozen.Parts) != 1 || p.Frozen.Parts[0].Partial == nil || p.Frozen.Parts[0].Partial.Result.Proof == nil {
 		t.Fatal("missing empty local witness", err)
 	}
 	if err := (Verifier{}).VerifyRange(s2.state.Root, s2.State(), key, key, result, p); err != nil {
@@ -284,9 +284,9 @@ func TestGlobalRangeTampering(t *testing.T) {
 	mutations := []func(*RangeProof){
 		func(p *RangeProof) { p.Version++ }, func(p *RangeProof) { p.Frozen = nil }, func(p *RangeProof) { p.Frozen.Before = nil }, func(p *RangeProof) { p.Frozen.After = nil },
 		func(p *RangeProof) { p.Frozen.First++ }, func(p *RangeProof) { p.Frozen.End = ^uint64(0) }, func(p *RangeProof) { p.Frozen.Parts = append(p.Frozen.Parts[:1], p.Frozen.Parts[2:]...) },
-		func(p *RangeProof) { p.Frozen.Before.MinKey = model.KeyFromUint64(2) }, func(p *RangeProof) { p.Frozen.After.Index++ }, func(p *RangeProof) { p.Frozen.Index.Data = append(p.Frozen.Index.Data, make([]byte, 32)...) },
-		func(p *RangeProof) { p.Frozen.Parts[0].Result.RowCount = ^uint64(0) }, func(p *RangeProof) { p.Frozen.Parts[0].Result.Proof = nil }, func(p *RangeProof) { p.Frozen.Parts[1].Result.Proof = &bmbtree.RangeProof{Version: 1} },
-		func(p *RangeProof) { p.Frozen.Parts[1].State.RecordCount-- }, func(p *RangeProof) { p.Active = &ResultWitness{} },
+		func(p *RangeProof) { p.Frozen.Before.MinKey = model.KeyFromUint64(2) }, func(p *RangeProof) { p.Frozen.After.Root[0] ^= 1 }, func(p *RangeProof) { p.Frozen.Index.Data = append(p.Frozen.Index.Data, make([]byte, 32)...) },
+		func(p *RangeProof) { p.Frozen.Parts[0].Partial.Result.RowCount = ^uint64(0) }, func(p *RangeProof) { p.Frozen.Parts[0].Partial.Result.Proof = nil }, func(p *RangeProof) { p.Frozen.Parts[1].Partial = p.Frozen.Parts[0].Partial },
+		func(p *RangeProof) { p.Frozen.Parts[1].MainRoot[0] ^= 1 }, func(p *RangeProof) { p.Active = &ResultWitness{} },
 	}
 	for i, mutate := range mutations {
 		bad := cloneRange(p)

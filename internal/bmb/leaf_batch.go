@@ -46,7 +46,7 @@ func (next *View) appendPreparedLeaves(old *View, prepared *PreparedBatch, h has
 			if leaf < len(prepared.leafHashes) {
 				p.putFullLeaf(uint32(q)+uint32(leaf), entries[start:end], leafSlots, &prepared.leafHashes[leaf])
 			} else {
-				h.buildLeafHashes(leafSlots, &hashes)
+				h.buildLeafHashes(leafSlots, &hashes, prepared.batchSHA256)
 				p.putFullLeaf(uint32(q)+uint32(leaf), entries[start:end], leafSlots, &hashes)
 			}
 		}

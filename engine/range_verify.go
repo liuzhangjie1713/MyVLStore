@@ -5,6 +5,15 @@ import (
 	"VLStore/model"
 )
 
+func (b FrozenBoundary) descriptor(position, k uint64) Descriptor {
+	return Descriptor{Index: position, ComponentID: position + 1, StartSeq: position * k,
+		RecordCount: k, MinKey: b.MinKey, MaxKey: b.MaxKey, Root: b.Root}
+}
+
+func (s State) frozenPartState(position uint64, minKey, maxKey model.Key, mainRoot model.Digest) bmbtree.State {
+	return s.ActiveState.FrozenState(position+1, position*s.MaxCompRecords, minKey, maxKey, mainRoot)
+}
+
 func verifyPart(root model.Digest, cp bmbtree.State, lo, hi model.Key, rows []model.Record, w ResultWitness) error {
 	if uint64(len(rows)) != w.RowCount {
 		return badProof("wrong result partition")
@@ -28,7 +37,7 @@ func (v Verifier) VerifyRange(root model.Digest, state State, lo, hi model.Key, 
 	if err := state.validateWith(root, v.indexVerifier()); err != nil {
 		return err
 	}
-	if lo.Compare(hi) > 0 || p.Version != globalProofVersion {
+	if lo.Compare(hi) > 0 || p.Version != RangeProofVersion {
 		return badProof("invalid query or proof version")
 	}
 	if (p.Frozen != nil) != needsFrozen(state, lo, hi) || (p.Active != nil) != needsActive(state, lo, hi) {
@@ -75,29 +84,50 @@ func (v Verifier) VerifyRange(root model.Digest, state State, lo, hi model.Key, 
 			if f.Before.MaxKey.Compare(lo) >= 0 {
 				return badProof("predecessor intersects query")
 			}
-			if err := add(*f.Before, a-1); err != nil {
+			if err := add(f.Before.descriptor(a-1, state.MaxCompRecords), a-1); err != nil {
 				return err
 			}
 			first--
 		}
+		type checkedPart struct {
+			state bmbtree.State
+			rows  []model.Record
+		}
+		checked := make([]checkedPart, len(f.Parts))
 		for i, part := range f.Parts {
-			index := a + uint64(i)
-			d, err := frozenDescriptor(index, part.State, state)
+			position := a + uint64(i)
+			count := state.MaxCompRecords
+			if part.Partial != nil {
+				if part.Partial.Result.Proof == nil || part.Partial.Result.RowCount > count {
+					return badProof("invalid partial component witness")
+				}
+				count = part.Partial.Result.RowCount
+			}
+			segment, err := take(count)
 			if err != nil {
 				return err
 			}
+			var minKey, maxKey model.Key
+			if part.Partial != nil {
+				minKey, maxKey = part.Partial.MinKey, part.Partial.MaxKey
+			} else {
+				minKey, maxKey = segment[0].Key, segment[len(segment)-1].Key
+			}
+			cp := state.frozenPartState(position, minKey, maxKey, part.MainRoot)
+			d := descriptor(position, cp)
 			if d.MaxKey.Compare(lo) < 0 || d.MinKey.Compare(hi) > 0 {
 				return badProof("selected component outside query")
 			}
-			if err := add(d, index); err != nil {
+			if err := add(d, position); err != nil {
 				return err
 			}
+			checked[i] = checkedPart{state: cp, rows: segment}
 		}
 		if f.After != nil {
 			if f.After.MinKey.Compare(hi) <= 0 {
 				return badProof("successor intersects query")
 			}
-			if err := add(*f.After, b); err != nil {
+			if err := add(f.After.descriptor(b, state.MaxCompRecords), b); err != nil {
 				return err
 			}
 			end++
@@ -105,12 +135,12 @@ func (v Verifier) VerifyRange(root model.Digest, state State, lo, hi model.Key, 
 		if err := v.indexVerifier().VerifyRange(state.indexState(), first, end, descriptors, f.Index); err != nil {
 			return badProof("component index range authentication failed")
 		}
-		for _, part := range f.Parts {
-			segment, err := take(part.Result.RowCount)
-			if err != nil {
-				return err
+		for i, part := range checked {
+			w := ResultWitness{RowCount: state.MaxCompRecords}
+			if partial := f.Parts[i].Partial; partial != nil {
+				w = partial.Result
 			}
-			if err := verifyPart(part.State.Root, part.State, lo, hi, segment, part.Result); err != nil {
+			if err := verifyPart(part.state.Root, part.state, lo, hi, part.rows, w); err != nil {
 				return err
 			}
 		}
@@ -133,13 +163,4 @@ func (v Verifier) VerifyRange(root model.Digest, state State, lo, hi model.Key, 
 		}
 	}
 	return nil
-}
-func (v Verifier) VerifyGet(root model.Digest, state State, key model.Key, row model.Record, found bool, p RangeProof) error {
-	var rows []model.Record
-	if found {
-		rows = []model.Record{row}
-	} else if row.Key != (model.Key{}) || len(row.Value) != 0 {
-		return badProof("noncanonical missing point")
-	}
-	return v.VerifyRange(root, state, key, key, rows, p)
 }

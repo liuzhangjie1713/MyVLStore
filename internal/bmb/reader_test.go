@@ -50,3 +50,43 @@ func TestMeasuredQueryUsesSameProof(t *testing.T) {
 		t.Fatal("instrumentation changed query", err)
 	}
 }
+
+type countingPointPages struct {
+	PageSource
+	pages []pageKey
+}
+
+func (s *countingPointPages) Page(level int, id uint32) (*Page, error) {
+	s.pages = append(s.pages, pageKey{level, id})
+	return s.PageSource.Page(level, id)
+}
+
+func TestPointInclusionReadsOnlyHitPath(t *testing.T) {
+	view, _, _ := compactTree(t, SHA256, 0, 96, nil)
+	reader := view.reader()
+	source := &countingPointPages{PageSource: reader.source}
+	reader.source = source
+	for _, pos := range []int{31, 32, 63, 64} {
+		key := NewKey(uint64(pos/16), uint64(pos%16))
+		source.pages = nil
+		row, found, p, err := reader.ProveGet(key)
+		if err != nil || !found || p.Start != uint64(pos) || p.Version != PointInclusionProofVersion || p.Before != nil || p.After != nil {
+			t.Fatal("expected single-record opening", pos, found, p, err)
+		}
+		want := []pageKey{{1, 0}, {0, uint32(pos / Capacity)}}
+		if !reflect.DeepEqual(source.pages, want) {
+			t.Fatalf("point %d read %v, want %v", pos, source.pages, want)
+		}
+		_, rangeProof, err := reader.ProveRange(key, key)
+		if err != nil || p.PayloadBytes() >= rangeProof.PayloadBytes() {
+			t.Fatalf("point %d: point=%d range=%d, %v", pos, p.PayloadBytes(), rangeProof.PayloadBytes(), err)
+		}
+		if err := VerifyGet(view.state.Root, view.state, key, row, found, p); err != nil {
+			t.Fatal(err)
+		}
+		if VerifyRange(view.state.Root, view.state, key, key, []Record{row}, p) == nil ||
+			VerifyGet(view.state.Root, view.state, key, Record{}, false, p) == nil {
+			t.Fatal("accepted inclusion as a range or missing point")
+		}
+	}
+}

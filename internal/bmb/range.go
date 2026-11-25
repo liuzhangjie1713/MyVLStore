@@ -1,6 +1,10 @@
 package bmb
 
-import "time"
+import (
+	"math/bits"
+	"slices"
+	"time"
+)
 
 // RangeProof is a page-micro-tree multiproof. Positions and the recursive
 // shape are derived from the root-authenticated count. Outside hashes are depth-first;
@@ -13,6 +17,8 @@ type RangeProof struct {
 	Hashes  []Digest
 	Keys    []Key
 }
+
+const PointInclusionProofVersion uint8 = 3
 
 // RangeProofVersion returns the range proof format for a validated state.
 func (s State) RangeProofVersion() uint8 {
@@ -35,11 +41,9 @@ func (v *Reader) proveRange(lo, hi Key, stats *QueryStats) ([]Record, RangeProof
 	if stats != nil {
 		started = time.Now()
 	}
-	if lo.Compare(hi) > 0 {
-		return nil, RangeProof{}, ErrInvalidRange
-	}
 	qread := v.session()
-	a, b, err := qread.bounds(lo, hi)
+	var lowerPath, upperPath pagePath
+	a, b, err := qread.bounds(lo, hi, &lowerPath, &upperPath)
 	if err != nil {
 		return nil, RangeProof{}, err
 	}
@@ -47,36 +51,9 @@ func (v *Reader) proveRange(lo, hi Key, stats *QueryStats) ([]Record, RangeProof
 		stats.Locate = time.Since(started)
 		started = time.Now()
 	}
-	proof := RangeProof{Version: v.state.RangeProofVersion(), Start: a}
-	left, right := a, b
-	if a > 0 {
-		e, err := qread.entryAt(a - 1)
-		if err != nil {
-			return nil, RangeProof{}, err
-		}
-		proof.Before = &RecordHeader{Key: e.Key, ValueHash: e.ValueHash}
-		left--
-	}
-	if b < v.state.RecordCount {
-		e, err := qread.entryAt(b)
-		if err != nil {
-			return nil, RangeProof{}, err
-		}
-		proof.After = &RecordHeader{Key: e.Key, ValueHash: e.ValueHash}
-		right++
-	}
-	q := v.state.RecordCount / Capacity
-	if left < q*Capacity && right > 0 {
-		if err := qread.proveNode(rootLevel(q), 0, 0, q*Capacity, left, right, &proof); err != nil {
-			return nil, RangeProof{}, err
-		}
-	}
-	if v.buffer != nil && right > q*Capacity {
-		if v.state.Version == CompactTailVersion {
-			proof.Hashes = v.buffer.proveCompactTail(hashing{v.state.Algorithm}, q*Capacity, left, right, proof.Hashes)
-		} else if err := qread.proveNode(0, uint32(q), q*Capacity, v.state.RecordCount%Capacity, left, right, &proof); err != nil {
-			return nil, RangeProof{}, err
-		}
+	proof, err := qread.proveLocatedRange(a, b, &lowerPath, &upperPath)
+	if err != nil {
+		return nil, RangeProof{}, err
 	}
 	if stats != nil {
 		stats.Proof = time.Since(started)
@@ -84,15 +61,71 @@ func (v *Reader) proveRange(lo, hi Key, stats *QueryStats) ([]Record, RangeProof
 	out, err := qread.recordsMeasured(a, b, stats)
 	return out, proof, err
 }
+
+func (q *readSession) proveLocatedRange(a, b uint64, lowerPath, upperPath *pagePath) (RangeProof, error) {
+	proof := RangeProof{Version: q.r.state.RangeProofVersion(), Start: a}
+	left, right := a, b
+	if a > 0 {
+		e, err := q.entryAt(a - 1)
+		if err != nil {
+			return RangeProof{}, err
+		}
+		proof.Before = &RecordHeader{Key: e.Key, ValueHash: e.ValueHash}
+		left--
+	}
+	if b < q.r.state.RecordCount {
+		e, err := q.entryAt(b)
+		if err != nil {
+			return RangeProof{}, err
+		}
+		proof.After = &RecordHeader{Key: e.Key, ValueHash: e.ValueHash}
+		right++
+	}
+	err := q.proveInterval(left, right, lowerPath, upperPath, &proof)
+	return proof, err
+}
+
+func (q *readSession) proveInterval(left, right uint64, lowerPath, upperPath *pagePath, proof *RangeProof) error {
+	v := q.r
+	mainCount := v.state.RecordCount / Capacity * Capacity
+	if left < mainCount && right > 0 {
+		if err := q.proveMain(left, min64(right, mainCount), mainCount, lowerPath, upperPath, proof); err != nil {
+			return err
+		}
+	}
+	if v.buffer != nil && right > mainCount {
+		if v.state.Version == CompactTailVersion {
+			proof.Hashes = v.buffer.proveCompactTail(hashing{v.state.Algorithm}, mainCount, left, right, proof.Hashes)
+		} else {
+			first := int(max64(left, mainCount) - mainCount)
+			proof.Hashes = v.buffer.appendOutsideHashes(first, int(right-mainCount), proof.Hashes)
+		}
+	}
+	return nil
+}
 func (v *Reader) ProveGet(key Key) (Record, bool, RangeProof, error) {
-	rows, p, err := v.ProveRange(key, key)
+	q := v.session()
+	var path pagePath
+	pos, err := q.lowerBound(key, false, &path)
 	if err != nil {
-		return Record{}, false, p, err
+		return Record{}, false, RangeProof{}, err
 	}
-	if len(rows) == 0 {
-		return Record{}, false, p, nil
+	if pos < v.state.RecordCount {
+		e, err := q.entryAt(pos)
+		if err != nil {
+			return Record{}, false, RangeProof{}, err
+		}
+		if e.Key == key {
+			p := RangeProof{Version: PointInclusionProofVersion, Start: pos}
+			if err := q.proveInterval(pos, pos+1, &path, &path, &p); err != nil {
+				return Record{}, false, RangeProof{}, err
+			}
+			row, err := v.readRecord(e)
+			return row, err == nil, p, err
+		}
 	}
-	return rows[0], true, p, nil
+	p, err := q.proveLocatedRange(pos, pos, &path, &path)
+	return Record{}, false, p, err
 }
 func (p RangeProof) PayloadBytes() int {
 	n := 1 + 8 + 2 + len(p.Hashes)*32 + len(p.Keys)*16
@@ -121,55 +154,75 @@ func (p *Page) proveCompactTail(h hashing, base, lo, hi uint64, hashes []Digest)
 	return hashes
 }
 
-func (v *readSession) proveNode(level int, id uint32, base, count, lo, hi uint64, out *RangeProof) error {
-	if lo <= base && base+count <= hi {
+// proveMain visits only the pages containing either edge of the opened interval.
+// Page hashes follow child-before-parent order: the separate left branch comes
+// first, then the right branch and the shared path. Keys use parent-first order.
+func (q *readSession) proveMain(lo, hi, count uint64, lowerPath, upperPath *pagePath, out *RangeProof) error {
+	if lo == 0 && hi == count {
 		return nil
 	}
-	var p *Page
-	if level == 0 && base == v.r.state.RecordCount/Capacity*Capacity && count < Capacity {
-		p = v.r.buffer
-	} else {
-		var err error
-		p, err = v.page(level, id)
-		if err != nil {
-			return err
+	shared := 0
+	for lo/recordWidth(shared) != (hi-1)/recordWidth(shared) {
+		shared++
+	}
+	appendPage := func(level int, edge uint64) error {
+		span := recordWidth(level)
+		id := uint32(edge / span)
+		base := uint64(id) * span
+		end := min64(base+span, count)
+		if lo <= base && end <= hi {
+			return nil
 		}
-	}
-	width := uint64(1)
-	if level > 0 {
-		width = recordWidth(level - 1)
-	}
-	first := int((max64(lo, base) - base) / width)
-	last := int(pageCount(min64(hi, base+count)-base, width))
-	if level > 0 {
-		for i := first; i < last; i++ {
-			childBase := base + uint64(i)*width
-			childCount := min64(width, base+count-childBase)
-			if childBase+childCount > hi {
-				out.Keys = append(out.Keys, p.key(i))
-			}
-			if err := v.proveNode(level-1, id*Capacity+uint32(i), childBase, childCount, lo, hi, out); err != nil {
+		// The predecessor may be in a page that neither key search visited.
+		p := lowerPath[level]
+		if p == nil || p.id() != id {
+			p = upperPath[level]
+		}
+		if p == nil || p.id() != id {
+			var err error
+			p, err = q.page(level, id)
+			if err != nil {
 				return err
 			}
 		}
+		width := childWidth(level)
+		first := int((max64(lo, base) - base) / width)
+		last := int(pageCount(min64(hi, end)-base, width))
+		out.Hashes = p.appendOutsideHashes(first, last, out.Hashes)
+		if hi < min64(base+uint64(last)*width, end) {
+			out.Keys = append(out.Keys, p.key(last-1))
+		}
+		return nil
 	}
-	var visit func(int, int, int)
-	visit = func(node, start, size int) {
-		if start >= p.count() {
-			return
+	for level := 0; level < shared; level++ {
+		if err := appendPage(level, lo); err != nil {
+			return err
 		}
-		if start+size <= first || start >= last {
-			out.Hashes = append(out.Hashes, p.hash(node))
-			return
-		}
-		if size == 1 {
-			return
-		}
-		visit(node*2, start, size/2)
-		visit(node*2+1, start+size/2, size/2)
 	}
-	visit(1, 0, Capacity)
+	for level := 0; level <= rootLevel(count/Capacity); level++ {
+		if err := appendPage(level, hi-1); err != nil {
+			return err
+		}
+	}
+	slices.Reverse(out.Keys)
 	return nil
+}
+
+// appendOutsideHashes emits the maximal aligned subtrees to either side of
+// [first, end), in left-to-right order. A right sibling can include padding,
+// but a subtree consisting only of padding is implicit in the proof.
+func (p *Page) appendOutsideHashes(first, end int, hashes []Digest) []Digest {
+	for start := 0; start < first; {
+		width := 1 << (bits.Len(uint(first-start)) - 1)
+		hashes = append(hashes, p.hash(leafNode(start, width)))
+		start += width
+	}
+	for count := p.count(); end < count; {
+		width := end & -end
+		hashes = append(hashes, p.hash(leafNode(end, width)))
+		end += width
+	}
+	return hashes
 }
 
 func max64(a, b uint64) uint64 {
